@@ -72,7 +72,7 @@ class AskResponse(BaseModel):
     # 表示题库已命中、AI 已生成建议并已安排自动发送倒计时，客户此时应看到"AI 思考中"而不是"转人工"提示。
     matched: bool = False
     # 仅在 status='pending' 时可能为 True：客户直接说了"转人工"之类明确要求转接真人，
-    # 客户端应立即展示"请描述具体问题"，并在非全人工模式下紧接着发客服微信二维码。
+    # 客户端应立刻出示客服微信二维码，不再要求客户在网页里补充问题。
     need_transfer_details: bool = False
 
 
@@ -872,14 +872,10 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
         database.mark_answered(conversation_id, greeting_text)
         return AskResponse(conversation_id=conversation_id, status="answered", answer=greeting_text, mode=mode)
 
-    # 客户明确要求转人工：跳过题库检索/AI 生成。客户端立即请客户补充具体问题，
-    # 并在非全人工模式下直接出示客服微信二维码。这里不发邮件。
+    # 客户明确要求转人工：跳过题库检索。网页上的补充问题到不了微信客服，
+    # 所以不再要求客户描述问题，客户端直接出示微信二维码。
     if is_explicit_transfer:
         database.set_retrieval_info(conversation_id, False, None, None, 0.0)
-        # 客户此时还没补充说明具体想咨询的问题（question 字段还是"转人工"这句占位文本），
-        # 标记一下：客户端刷新页面恢复历史记录时要据此重新展示"请描述您的问题"输入框，
-        # 而不是误当成已经转人工成功、只需要安静等待的状态。
-        database.set_awaiting_transfer_details(conversation_id, True)
         database.set_is_explicit_transfer(conversation_id, True)
         conversation = database.get_conversation(conversation_id)
         await manager.broadcast({"type": "new_question", "conversation": dict(conversation)})
@@ -892,7 +888,7 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
             need_transfer_details=True,
         )
 
-    # 未命中题库时统一转人工。不发邮件；非全人工模式下，客户端等满 10 秒会出示微信二维码。
+    # 未命中题库时统一转人工。客户端立刻出示「请扫码添加人工客服微信」和二维码，不再等 10 秒。
     # pending_matched 仅人机协同模式下可能为 True：题库已命中、AI 已生成建议并安排好自动发送倒计时，
     # 客户此时应看到"AI 思考中"而不是"转人工"提示；其余情况（未命中/全人工）都应显示转人工提示。
     pending_matched = False

@@ -156,33 +156,6 @@
         color: #6b7686;
       }
 
-      /* 客户主动说"转人工"后，需要客户补充说明具体想咨询的问题。 */
-      .transfer-question-input {
-        display: block;
-        width: 100%;
-        min-height: 60px;
-        margin-top: 10px;
-        border: 1px solid #d7dfec;
-        border-radius: 10px;
-        padding: 9px 10px;
-        font: inherit;
-        /* 不能低于 16px：iOS Safari 对 font-size < 16px 的输入框，聚焦时会自动放大整页，
-           放大后不会自动还原，表现为"点了输入框/发送后页面显示不全、右边被挤出屏幕"。 */
-        font-size: 16px;
-        outline: none;
-        resize: vertical;
-        box-sizing: border-box;
-      }
-
-      .transfer-question-input:focus {
-        border-color: #009c84;
-      }
-
-      /* 提交按钮直接跟在问题输入框下面，需要单独留一点上边距。 */
-      .transfer-question-submit {
-        margin-top: 10px;
-      }
-
       .composer-wrap {
         border-top: 1px solid #e8edf5;
         background: #ffffff;
@@ -434,8 +407,7 @@
       // 客户是内地用户，转人工时不再收集邮箱，直接出示客服微信二维码。
       // 页面加载时带一个时间戳，避免管理员刚换过图、浏览器还拿着旧缓存。
       const WECHAT_QR_URL = "/api/wechat-qr?v=" + Date.now();
-      const WECHAT_QR_TRANSFER_TEXT = "请扫码添加客服微信。描述完问题后，我们也会在这个页面继续回复您";
-      const WECHAT_QR_BUSY_TEXT = "人工客服正忙，请扫码添加客服微信，我们会尽快回复您";
+      const WECHAT_QR_TEXT = "请扫码添加人工客服微信";
 
       // 用 sessionStorage（不是 localStorage）保存会话 id：sessionStorage 只在"当前标签页"存在，
       // 刷新页面（F5）不会清空，正好可以借它的这段生命周期恢复聊天记录；但客户把标签页叉掉/
@@ -593,110 +565,14 @@
         messages.scrollTop = messages.scrollHeight;
       }
 
-      // 在指定气泡后面新增一条二维码消息，并按 wechat_qr 落库，刷新后能原样重放。
-      // 全人工模式不调用这里：该模式下客服一直盯着工作台，原来也就不向客户要邮箱。
-      function showWechatQrAfter(afterEl, conversationId, text) {
-        const el = document.createElement("div");
-        el.className = "message bot wechat-qr-message";
-        fillWechatQr(el, text);
-        if (afterEl && afterEl.parentNode === messages) {
-          afterEl.insertAdjacentElement("afterend", el);
-        } else {
-          messages.appendChild(el);
-        }
-        messages.scrollTop = messages.scrollHeight;
-        recordBubble(el, "bot", "wechat_qr", { content: text, afterEl, conversationId });
-        return el;
-      }
-
-      // 客户直接说"转人工"之类明确要求转接真人："转人工"这几个字本身不是一句有实际内容的
-      // 提问，客服光看这个不知道要处理什么，所以要请客户再描述一次具体想咨询的问题（必填）。
-      // 微信二维码不放在这个表单里，由调用方在表单后面单独发一条，避免提交后表单收起时把二维码一起收掉，
-      // 也避免 10 秒后再发一次变成两张码。
-      function renderTransferQuestionPrompt(el, conversationId, isManual, mode) {
-        el.innerHTML = "";
-
-        const textEl = document.createElement("div");
-        textEl.textContent = "好的，请您简单描述一下想咨询的具体问题，我们马上为您转接人工客服～";
-        el.appendChild(textEl);
-
-        // 明细里标记成 transfer_form：刷新时如果客户还没提交补充问题（awaiting_transfer_details
-        // 还是 1），要把这个气泡重新渲染成可填写的表单，让客户能接着把流程走完。
-        updateBubbleRecord(el, { content: textEl.textContent, kind: "transfer_form", conversation_id: conversationId });
-
-        const questionInput = document.createElement("textarea");
-        questionInput.className = "transfer-question-input";
-        questionInput.placeholder = "请输入您想咨询的问题";
-        el.appendChild(questionInput);
-
-        const submitBtn = document.createElement("button");
-        submitBtn.type = "button";
-        submitBtn.className = "transfer-question-submit";
-        submitBtn.textContent = "提交";
-        el.appendChild(submitBtn);
-
-        const statusEl = document.createElement("div");
-        statusEl.className = "wechat-qr-fallback";
-        statusEl.style.display = "none";
-        el.appendChild(statusEl);
-
-        function showStatus(text) {
-          statusEl.textContent = text;
-          statusEl.style.display = "block";
-          messages.scrollTop = messages.scrollHeight;
-        }
-
-        submitBtn.addEventListener("click", async () => {
-          const question = questionInput.value.trim();
-          if (!question) {
-            showStatus("请输入您想咨询的问题");
-            return;
-          }
-          submitBtn.disabled = true;
-          try {
-            const res = await fetch(`/api/conversations/${conversationId}/transfer-question`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ question }),
-            });
-            if (!res.ok) throw new Error();
-            const data = await res.json().catch(() => ({}));
-            questionInput.remove();
-            submitBtn.remove();
-            statusEl.remove();
-
-            // 客户填的问题单独成一条正常大小的消息保留下来，不再挤在上面那句
-            // "好的，请您简单描述…"提示下面变成一行不起眼的小字。
-            addMessage(question, "user");
-
-            // 主动转人工时补充的这个问题，后端会跟正常提问一样过一遍"无关闲聊/低俗/违法/
-            // 涉政等不当内容"判断——命中的话直接展示引导语，到此结束，不进入转人工等待状态。
-            // 二维码如果已经发过就留在上面，不撤回。
-            if (data && data.irrelevant) {
-              addMessage(data.answer || "这个问题好像和产品咨询没有太大关系呢。", "bot");
-              return;
-            }
-
-            const followUp = addMessage("", "bot");
-            // 非全人工模式的二维码在表单出现时就已经发出，这里只确认问题已更新，不再等 10 秒补第二张。
-            const confirmText = isManual
-              ? `已将你的问题「${question}」更新给人工客服，请稍候`
-              : `已将你的问题「${question}」更新给人工客服，请稍候。如需更快联系，请扫上方二维码添加客服微信`;
-            setFinalText(followUp, confirmText);
-            // kind=waiting：这个气泡是本条对话的轮询锚点，刷新时如果还没等到回复，
-            // 要从这个气泡接着轮询。
-            updateBubbleRecord(followUp, { kind: "waiting", conversation_id: conversationId });
-            pollAnswer(conversationId, followUp, false, mode, {
-              question,
-              skipWechat: !isManual,
-            }).catch(() => {});
-          } catch (err) {
-            submitBtn.disabled = false;
-            showStatus("提交失败，请稍后重试");
-          }
+      // 把当前气泡改成统一的转人工提示加二维码，并落库。主动转人工、题库未命中、全人工模式都用这一条。
+      function presentWechatQr(el, conversationId) {
+        fillWechatQr(el, WECHAT_QR_TEXT);
+        updateBubbleRecord(el, {
+          content: WECHAT_QR_TEXT,
+          kind: "wechat_qr",
+          conversation_id: conversationId,
         });
-
-        messages.scrollTop = messages.scrollHeight;
       }
 
       // ---------------- 产品选择：不同产品各自有独立题库，提问前先确定产品 ----------------
@@ -797,9 +673,9 @@
 
       // 治本方案的核心：把明细表里的消息按显示顺序逐条重放，DOM 里的每个气泡跟落库时
       // 一一对应，刷新前看到什么、刷新后就是什么。只有两类气泡需要"复活"成可交互状态：
-      // 1）还没提交的补充问题表单要重新渲染成表单而不是静态文字；
-      // 2）微信二维码（以及还没填过的旧版留邮箱气泡）要重新画出二维码；
-      // 3）还没等到最终回复的等待气泡要接回轮询。二维码已经出现过就不要再补一张。
+      // 1）还没提交的旧版补充问题表单改成二维码，不再恢复输入框；
+      // 2）微信二维码（以及还没填过的旧版留邮箱气泡）重新画出二维码；
+      // 3）还没等到最终回复的等待气泡接回轮询。已经是转人工且还没发过二维码的，立刻补上。
       // 其余一律按静态文字原样展示。
       function replayChatMessages(msgItems, convItems) {
         const convById = {};
@@ -823,10 +699,9 @@
         });
 
         const waitingElByConv = {};
+        const wechatElByConv = {};
         // 二维码出现在等待气泡之后时，客服回复要插在二维码后面，不能把二维码盖掉。
         const wechatAfterWaiting = {};
-        // 还没提交的转人工表单：旧记录里可能还没有二维码，重放结束后补发一张。
-        const transferAwaitingEl = {};
 
         // 重放期间关闭落库：这些气泡本来就在明细表里，再记一遍会越刷越多。
         recordingEnabled = false;
@@ -834,27 +709,30 @@
           msgItems.forEach((row) => {
             const conv = row.conversation_id ? convById[row.conversation_id] : null;
 
-            // 补充问题表单：客户还没提交过（awaiting_transfer_details=1）就要复活成表单，
-            // 提交过了就只剩那句引导语，按静态文字展示。
+            // 旧版「请描述具体问题」表单不再恢复。后面如果已经有二维码就跳过这句；
+            // 还没有的话，这个气泡直接改成统一的扫码提示。
             if (row.kind === "transfer_form" && conv && conv.awaiting_transfer_details) {
+              if (busyShownByConv[conv.id]) return;
               const el = addMessage("", "bot");
-              renderTransferQuestionPrompt(el, conv.id, conv.mode_used === "manual", conv.mode_used);
+              fillWechatQr(el, WECHAT_QR_TEXT);
               el._recordId = Promise.resolve(row.id);
-              if (conv.mode_used !== "manual") transferAwaitingEl[conv.id] = el;
+              wechatElByConv[conv.id] = el;
+              busyShownByConv[conv.id] = true;
               return;
             }
 
-            // 微信二维码原样重画。还没提交过的旧版留邮箱表单也改成二维码，不再向客户要邮箱。
-            // 已经留过邮箱或已经回复的旧表单，按当时留下的文字静态展示。
+            // 微信二维码一律画成同一句提示。还没提交过的旧版留邮箱表单也改成二维码。
             const reviveQr =
               row.kind === "wechat_qr" ||
               (row.kind === "email_form" && conv && conv.status !== "answered" && !conv.email);
             if (reviveQr) {
               const el = addMessage("", "bot");
-              const text = row.kind === "wechat_qr" && row.content ? row.content : WECHAT_QR_BUSY_TEXT;
-              fillWechatQr(el, text);
+              fillWechatQr(el, WECHAT_QR_TEXT);
               el._recordId = Promise.resolve(row.id);
-              if (conv && waitingElByConv[conv.id]) wechatAfterWaiting[conv.id] = el;
+              if (conv) {
+                wechatElByConv[conv.id] = el;
+                if (waitingElByConv[conv.id]) wechatAfterWaiting[conv.id] = el;
+              }
               return;
             }
 
@@ -882,23 +760,27 @@
           recordingEnabled = true;
         }
 
-        // 旧会话说了"转人工"但明细里还没有二维码：补发一张，并落库，下次刷新就不用再补。
-        Object.keys(transferAwaitingEl).forEach((convId) => {
-          if (busyShownByConv[convId]) return;
-          showWechatQrAfter(transferAwaitingEl[convId], Number(convId), WECHAT_QR_TRANSFER_TEXT);
-          busyShownByConv[convId] = true;
-        });
-
-        // 接回轮询：elapsedMs 用真实提问时间算。二维码或旧版正忙提示出现过就不再重复。
+        // 接回轮询。转人工且还没发过二维码的，会立刻补上，不再等 10 秒。
         // 只有二维码排在等待气泡后面时，才把它当作回复的插入锚点。
         Object.keys(waitingElByConv).forEach((convId) => {
           const conv = convById[convId];
           if (!conv) return;
           pollAnswer(conv.id, waitingElByConv[convId], !!conv.matched, conv.mode_used, {
-            question: conv.question,
             elapsedMs: elapsedMsSince(conv.created_at),
             skipWechat: !!busyShownByConv[conv.id],
             followUpEl: wechatAfterWaiting[conv.id] || null,
+          }).catch(() => {});
+        });
+
+        // 新的转人工只有一张二维码、没有等待气泡。对话还没回复时，从这张码接着等网页回复，
+        // 回复会插在二维码后面，不会把码盖掉。
+        Object.keys(wechatElByConv).forEach((convId) => {
+          if (waitingElByConv[convId]) return;
+          const conv = convById[convId];
+          if (!conv || conv.status === "answered" || conv.matched) return;
+          pollAnswer(conv.id, wechatElByConv[convId], false, conv.mode_used, {
+            skipWechat: true,
+            followUpEl: wechatElByConv[convId],
           }).catch(() => {});
         });
       }
@@ -918,39 +800,19 @@
               addMessage(item.answer || "", "bot");
               return;
             }
-            // 客户当时说了"转人工"之类，但还没来得及提交"具体想咨询的问题"这个补充表单
-            // （question 字段目前还是"转人工"这句占位文本）：不能像普通未命中问题那样恢复出
-            // 一句只会一直不变的"已收到您的问题…"，那样客户就永远没机会把真正想问的内容
-            // 告诉客服了。这里要重新弹出同一个"请描述您的问题"输入框，让客户能继续把这个
-            // 流程走完，跟第一次遇到时看到的一模一样。
-            if (item.awaiting_transfer_details) {
-              const bubble = addMessage("", "bot");
-              renderTransferQuestionPrompt(bubble, item.id, item.mode_used === "manual", item.mode_used);
-              if (item.mode_used !== "manual") {
-                showWechatQrAfter(bubble, item.id, WECHAT_QR_TRANSFER_TEXT);
-              }
+            const bubble = addMessage("", "bot");
+            if (!item.matched) {
+              // 已经转人工：不管是主动说的、题库未命中，还是全人工模式，都只出示扫码提示。
+              presentWechatQr(bubble, item.id);
+              pollAnswer(item.id, bubble, false, item.mode_used, {
+                skipWechat: true,
+                followUpEl: bubble,
+              }).catch(() => {});
               return;
             }
-            // 还没有最终回复的问题（客服/AI 还在处理）：恢复出等待中的提示文案，并接回轮询。
-            // elapsedMs 按提问时间算出这条对话已经等了多久，传给 pollAnswer 后它会用"剩余
-            // 时间"而不是重新数满 10 秒。
-            //
-            // is_explicit_transfer=true 说明这条对话是客户主动说"转人工"、自己补充过具体问题
-            // 后进入的等待状态（跟题库未命中被动转人工是两种不同的起点）：这时不能恢复出
-            // "已收到您的问题，正在为您转接人工客服"这句。二维码由轮询在剩余等待时间到点后补上，
-            // 所以这里的确认句先不说"上方二维码"。
-            const bubble = addMessage("", "bot");
-            const initialText = item.is_explicit_transfer
-              ? `已将你的问题「${item.question}」更新给人工客服，请稍候`
-              : item.matched
-              ? "AI 正在思考您的问题，请稍候..."
-              : "已收到您的问题，正在为您转接人工客服，请稍候";
-            setThinkingText(bubble, initialText);
-            // 兜底推演出的气泡会照常落库（recordingEnabled 一直是 true），这里补上等待锚点
-            // 标记，这样下一次刷新就能直接走"按明细逐条重放"的新路径，不用再推演一遍。
+            setThinkingText(bubble, "AI 正在思考您的问题，请稍候...");
             updateBubbleRecord(bubble, { kind: "waiting", conversation_id: item.id });
-            pollAnswer(item.id, bubble, item.matched, item.mode_used, {
-              question: item.question,
+            pollAnswer(item.id, bubble, true, item.mode_used, {
               elapsedMs: elapsedMsSince(item.created_at),
             }).catch(() => {});
           });
@@ -976,43 +838,31 @@
         return data;
       }
 
-      // 不设置"等太久就放弃"的极端兜底：AI 的反馈不会超过 10 秒这个量级（matched=true 时），
-      // 题库未命中时，等满 10 秒会直接出示客服微信二维码，客户可以扫码继续联系；
-      // 这里持续轮询直到客服/AI 给出最终回复为止，客户不需要手动刷新页面。
-      // options.skipWechat：二维码已经发过（主动转人工时跟补充问题表单一起出现），
-      // 或者刷新前明细里已经有过，就不要再补一张。
-      // options.elapsedMs：这条对话已经等待了多久（刷新页面恢复历史记录时，按服务端记录的
-      // 提问时间算出来，而不是固定传 0）——避免每次刷新都重新从 0 开始数 10 秒。
+      // 题库已命中时继续等 AI。转人工时二维码在进入这里之前就已经发出，这里只负责等网页上的最终回复，
+      // 回复插在二维码后面，不把二维码盖掉。
+      // options.skipWechat：二维码已经发过，不要再补一张。
+      // options.elapsedMs：刷新恢复时这条对话已经等了多久，避免 AI 那句「思考时间较长」重新数满 10 秒。
       async function pollAnswer(conversationId, loadingEl, matched, mode, options) {
         options = options || {};
         const elapsedMs = Math.max(0, options.elapsedMs || 0);
         const remainingMs = Math.max(0, 10000 - elapsedMs);
         let answered = false;
-        // 未命中题库、真正转人工时，微信二维码会作为新的一条消息追加在等待气泡下面，
-        // 不会覆盖掉前面"已收到您的问题，正在为您转接人工客服，请稍候"这条消息。
-        // 客服最终回复也不写进二维码气泡里，而是再另起一条，二维码一直留着可以扫。
-        // 全人工模式不发二维码，客服回复同样另起一条，不覆盖"已收到您的问题"。
-        // options.followUpEl：刷新恢复时，排在等待气泡后面的那张二维码。回复插在它后面。
         let followUpEl = options.followUpEl || null;
         const skipWechat = !!options.skipWechat || !!options.skipBusy;
 
-        // matched=true 说明题库已命中、AI 正在准备自动发送，全程只出现"AI"相关的话术。
-        // 只有 matched=false 且还没发过二维码时，才在等满 10 秒后出示二维码。
-        // 全人工模式不发二维码：问题已经在工作台待处理队列里，客服会直接在网页回复。
-        const isManual = mode === "manual";
-        const busyTimer = isManual || skipWechat
-          ? null
-          : matched
+        // 旧的等待气泡如果其实已经是转人工、又还没发过二维码，立刻换成扫码提示，不再等 10 秒。
+        if (!matched && !skipWechat) {
+          presentWechatQr(loadingEl, conversationId);
+          followUpEl = loadingEl;
+        }
+
+        const busyTimer = matched
           ? setTimeout(() => {
               if (!answered) {
                 setFinalText(loadingEl, "AI 思考时间较长，请耐心等待");
               }
             }, remainingMs)
-          : setTimeout(() => {
-              if (!answered) {
-                followUpEl = showWechatQrAfter(loadingEl, conversationId, WECHAT_QR_BUSY_TEXT);
-              }
-            }, remainingMs);
+          : null;
 
         while (true) {
           await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -1022,14 +872,8 @@
             if (data.status === "answered" && data.answer) {
               answered = true;
               clearTimeout(busyTimer);
-              // 有二维码时，回复插在二维码后面，二维码本身保留。
-              // 全人工模式没有二维码，回复也另起一条，不覆盖"已收到您的问题"。
-              // 其余情况（10 秒内就回复了）直接把等待气泡换成答案。
-              const targetEl = followUpEl
-                ? addMessageAfter(followUpEl, "", "bot")
-                : isManual
-                ? addMessageAfter(loadingEl, "", "bot")
-                : loadingEl;
+              // 有二维码时，回复插在二维码后面。题库命中的等待气泡则直接换成答案。
+              const targetEl = followUpEl ? addMessageAfter(followUpEl, "", "bot") : loadingEl;
               setFinalText(targetEl, data.answer);
               updateBubbleRecord(targetEl, { kind: "text", conversation_id: conversationId });
               return;
@@ -1064,26 +908,18 @@
           if (data.status === "answered") {
             setFinalText(loading, data.answer);
             updateBubbleRecord(loading, { kind: "text", conversation_id: data.conversation_id });
-          } else if (data.need_transfer_details) {
-            // 客户直接说了"转人工"之类：不用再演"AI 思考"，直接请客户补充具体问题。
-            // 不是全人工模式时，紧接着发一张客服微信二维码。这里先不轮询——客户还没提交
-            // 真正想问的问题，提交之后才会另起一条消息并开始轮询。
-            renderTransferQuestionPrompt(loading, data.conversation_id, data.mode === "manual", data.mode);
-            if (data.mode !== "manual") {
-              showWechatQrAfter(loading, data.conversation_id, WECHAT_QR_TRANSFER_TEXT);
-            }
+          } else if (!data.matched) {
+            // 主动转人工、题库未命中、全人工模式：都是同一句提示，然后发二维码。不再描述问题，也不再等 10 秒。
+            presentWechatQr(loading, data.conversation_id);
+            pollAnswer(data.conversation_id, loading, false, data.mode, {
+              skipWechat: true,
+              followUpEl: loading,
+            }).catch(() => {});
           } else {
-            // 人机协同模式下，若题库已命中（AI 已生成建议、进入自动发送倒计时），
-            // 客户看到的应该是"AI 思考中"，不是"转人工"提示——只有未命中时才是真正转人工。
-            setThinkingText(
-              loading,
-              data.matched ? "AI 正在思考您的问题，请稍候..." : "已收到您的问题，正在为您转接人工客服，请稍候"
-            );
-            // kind=waiting：这个气泡是本条对话的轮询锚点，刷新时如果还没等到回复，要从
-            // 这个气泡接着轮询，后续的"人工客服正忙"等提示也插在它后面。
+            // 题库已命中，AI 正在准备回复。这里不出现转人工和二维码。
+            setThinkingText(loading, "AI 正在思考您的问题，请稍候...");
             updateBubbleRecord(loading, { kind: "waiting", conversation_id: data.conversation_id });
-            // 同上，不 await，避免发送按钮被长时间轮询锁死。
-            pollAnswer(data.conversation_id, loading, data.matched, data.mode, { question: text }).catch(() => {});
+            pollAnswer(data.conversation_id, loading, true, data.mode).catch(() => {});
           }
         } catch (err) {
           setFinalText(loading, `出错了：${err.message}`);
