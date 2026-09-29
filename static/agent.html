@@ -1015,10 +1015,24 @@
           </div>
         </div>
 
+        <div id="admin-wechat-qr-section" style="display: none;">
+          <h4>客服微信二维码</h4>
+          <p style="font-size: 12px; color: #94a1b8; margin: 0 0 10px; line-height: 1.6;">
+            客户转人工时会直接看到这张二维码，不再填写邮箱。全人工模式不会展示。支持 PNG、JPG、WEBP，不超过 2MB。
+          </p>
+          <img id="wechat-qr-preview" alt="客服微信二维码" style="display: none; width: 160px; height: auto; border-radius: 8px; border: 1px solid #e8edf5; margin-bottom: 10px;" />
+          <div id="wechat-qr-empty" style="font-size: 13px; color: #6b7686; margin-bottom: 10px;">尚未上传</div>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <input id="wechat-qr-file" type="file" accept="image/png,image/jpeg,image/webp" />
+            <button class="btn btn-primary" id="save-wechat-qr-btn">上传</button>
+          </div>
+        </div>
+
         <div id="admin-notify-email-section" style="display: none;">
           <h4>邮件提醒收件人</h4>
           <p style="font-size: 12px; color: #94a1b8; margin: 0 0 10px; line-height: 1.6;">
-            题库未命中/全人工模式的即时提醒，以及下面的定时汇总提醒，都会发到这个邮箱；多个邮箱用英文逗号分隔。
+            待处理队列定时提醒，以及下面的每日数据日报，都会发到这个邮箱；多个邮箱用英文逗号分隔。
+            客户转人工时不再收集邮箱，也不会因此发即时邮件，客户会直接看到上面的微信二维码。
           </p>
           <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
             <input
@@ -1035,8 +1049,7 @@
           <h4>待处理队列定时提醒（邮件）</h4>
           <p style="font-size: 12px; color: #94a1b8; margin: 0 0 10px; line-height: 1.6;">
             开启后，只要待处理队列不为空，系统会每隔设定的分钟数发一封邮件，汇总当前有多少位客户、
-            多少条问题待处理；客户问题一旦转人工（题库未命中，或全人工模式下的任意新问题），也会
-            立即单独发一封邮件提醒，此设置不影响那部分即时提醒。
+            多少条问题待处理。客户转人工时不会再额外发即时邮件。
           </p>
           <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
             <button class="btn" id="reminder-toggle-btn">加载中...</button>
@@ -1140,6 +1153,11 @@
       const saveSmtpBtn = document.getElementById("save-smtp-btn");
       const testSmtpBtn = document.getElementById("test-smtp-btn");
       const adminNotifyEmailSection = document.getElementById("admin-notify-email-section");
+      const adminWechatQrSection = document.getElementById("admin-wechat-qr-section");
+      const wechatQrPreview = document.getElementById("wechat-qr-preview");
+      const wechatQrEmpty = document.getElementById("wechat-qr-empty");
+      const wechatQrFile = document.getElementById("wechat-qr-file");
+      const saveWechatQrBtn = document.getElementById("save-wechat-qr-btn");
       const notifyEmailInput = document.getElementById("notify-email-input");
       const saveNotifyEmailBtn = document.getElementById("save-notify-email-btn");
       const adminReminderSection = document.getElementById("admin-reminder-section");
@@ -1333,6 +1351,7 @@
         adminDailyReportSection.style.display = agent.role === "admin" ? "block" : "none";
         adminIrrelevantSection.style.display = agent.role === "admin" ? "block" : "none";
         adminNotifyEmailSection.style.display = agent.role === "admin" ? "block" : "none";
+        adminWechatQrSection.style.display = agent.role === "admin" ? "block" : "none";
         adminSmtpSection.style.display = agent.role === "admin" ? "block" : "none";
         refreshMode();
         await refreshProducts();
@@ -1344,6 +1363,7 @@
           refreshDailyReportSettings();
           refreshIrrelevantFilterSettings();
           refreshNotifyEmail();
+          refreshWechatQrPreview();
           refreshSmtpSettings();
         }
         connectWebSocket(token);
@@ -1496,6 +1516,50 @@
           showToast(err.message);
         } finally {
           testSmtpBtn.disabled = false;
+        }
+      });
+
+      // ---------------- 客服微信二维码 ----------------
+
+      async function refreshWechatQrPreview() {
+        const url = "/api/wechat-qr?v=" + Date.now();
+        try {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error();
+          wechatQrPreview.src = url;
+          wechatQrPreview.style.display = "block";
+          wechatQrEmpty.style.display = "none";
+        } catch (err) {
+          wechatQrPreview.style.display = "none";
+          wechatQrEmpty.style.display = "block";
+          wechatQrEmpty.textContent = "尚未上传";
+        }
+      }
+
+      saveWechatQrBtn.addEventListener("click", async () => {
+        const file = wechatQrFile.files && wechatQrFile.files[0];
+        if (!file) {
+          showToast("请先选择二维码图片");
+          return;
+        }
+        const body = new FormData();
+        body.append("file", file);
+        saveWechatQrBtn.disabled = true;
+        try {
+          const res = await fetch("/api/wechat-qr", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${currentToken}` },
+            body,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || "上传失败");
+          wechatQrFile.value = "";
+          await refreshWechatQrPreview();
+          showToast("微信二维码已更新");
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          saveWechatQrBtn.disabled = false;
         }
       });
 

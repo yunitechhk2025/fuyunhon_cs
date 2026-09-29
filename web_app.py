@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -72,7 +72,7 @@ class AskResponse(BaseModel):
     # 表示题库已命中、AI 已生成建议并已安排自动发送倒计时，客户此时应看到"AI 思考中"而不是"转人工"提示。
     matched: bool = False
     # 仅在 status='pending' 时可能为 True：客户直接说了"转人工"之类明确要求转接真人，
-    # 客户端应立即展示"请描述具体问题 + 留邮箱（选填）"的入口，不必再经历"AI 思考/等待 10 秒"这段过程。
+    # 客户端应立即展示"请描述具体问题"，并在非全人工模式下紧接着发客服微信二维码。
     need_transfer_details: bool = False
 
 
@@ -113,9 +113,8 @@ class LeaveEmailRequest(BaseModel):
 
 
 class TransferQuestionRequest(BaseModel):
-    # 客户主动说"转人工"之后，需要客户再描述一次具体想咨询的问题（"转人工"本身不是一句
-    # 有实际内容的提问，客服光看这几个字不知道要处理什么）；邮箱选填，留下真实格式的邮箱
-    # 才会真正发邮件通知客服，不留邮箱也不影响问题内容的更新和客服在工作台实时看到。
+    # 客户主动说"转人工"之后，需要再描述一次具体想咨询的问题。
+    # email 只为兼容还没刷新的旧页面：服务端直接忽略，不再保存、也不再发邮件。
     question: str
     email: Optional[str] = None
 
@@ -317,9 +316,8 @@ def _is_pure_greeting(text: str) -> bool:
 
 
 # 客户直接说"转人工""人工客服"之类，是明确要求转接真人、不是一句需要检索/AI 回答的正常问题——
-# 不应该走题库检索，更不应该被"无关闲聊"AI 判断误判掉（比如被当成与产品无关而回一句引导语）。
-# 命中后直接进入"转人工需要留邮箱"流程：不立即发邮件提醒客服，只有客户真的填了有效邮箱才通知，
-# 与题库未命中等太久后的留邮箱入口共用同一条规则（不留邮箱就不会触发任何邮件）。
+# 不应该走题库检索，更不应该被"无关闲聊"AI 判断误判掉。
+# 命中后客户端请客户补充具体问题，并直接出示客服微信二维码（全人工模式不出示）。
 _EXPLICIT_TRANSFER_PATTERN = re.compile(
     r"(转人工|转接人工|转真人|人工客服|真人客服|找人工|找客服|人工坐席|接入人工|人工服务|人工帮我|"
     r"human agent|talk to (a )?human|real person)",
@@ -712,7 +710,65 @@ async def test_smtp_settings(req: SmtpTestRequest, agent: dict = Depends(require
     return {"success": True, "detail": detail}
 
 
-# ---------------- 邮件提醒收件邮箱（即时提醒 + 定时提醒共用） ----------------
+# ---------------- 客服微信二维码（代替向客户收集邮箱） ----------------
+
+WECHAT_QR_MAX_BYTES = 2 * 1024 * 1024
+_WECHAT_QR_FILE = database.DATA_DIR / "wechat-qr.bin"
+
+
+def _sniff_image_type(data: bytes) -> Optional[str]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _wechat_qr_file() -> Optional[Path]:
+    if _WECHAT_QR_FILE.exists() and _WECHAT_QR_FILE.stat().st_size > 0:
+        return _WECHAT_QR_FILE
+    for name in ("wechat-qr.png", "wechat-qr.jpg", "wechat-qr.jpeg", "wechat-qr.webp"):
+        fallback = STATIC_DIR / name
+        if fallback.exists():
+            return fallback
+    return None
+
+
+@app.get("/api/wechat-qr")
+def get_wechat_qr() -> FileResponse:
+    path = _wechat_qr_file()
+    if path is None:
+        raise HTTPException(status_code=404, detail="客服微信二维码尚未配置")
+    media = database.get_setting("wechat_qr_media_type", "image/png") or "image/png"
+    if path != _WECHAT_QR_FILE:
+        guessed = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+        }.get(path.suffix.lower(), "image/png")
+        media = guessed
+    return FileResponse(path, media_type=media, headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/wechat-qr")
+async def upload_wechat_qr(file: UploadFile = File(...), agent: dict = Depends(require_admin)) -> dict:
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="请选择一张图片")
+    if len(data) > WECHAT_QR_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="图片不能超过 2MB")
+    media = _sniff_image_type(data)
+    if media is None:
+        raise HTTPException(status_code=400, detail="请上传 PNG、JPG 或 WEBP 图片")
+    _WECHAT_QR_FILE.write_bytes(data)
+    database.set_setting("wechat_qr_media_type", media)
+    return {"success": True}
+
+
+# ---------------- 邮件提醒收件邮箱（定时提醒与每日日报共用） ----------------
 
 @app.get("/api/notify-email")
 def get_notify_email() -> dict:
@@ -816,10 +872,8 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
         database.mark_answered(conversation_id, greeting_text)
         return AskResponse(conversation_id=conversation_id, status="answered", answer=greeting_text, mode=mode)
 
-    # 客户明确要求转人工：跳过题库检索/AI 生成，直接进入"转人工"状态，客户端立即展示留邮箱入口。
-    # 转人工的必要条件是客户填写（真实格式的）邮箱——这里不会立即发邮件提醒客服，只有客户在留
-    # 邮箱入口提交了合法邮箱后，才会真正发邮件通知（见 /leave-email 接口），避免每次客户单纯说一句
-    # "转人工"就触发一封没有联系方式、客服也没法回复的邮件；客服在工作台仍能实时看到这条待处理对话。
+    # 客户明确要求转人工：跳过题库检索/AI 生成。客户端立即请客户补充具体问题，
+    # 并在非全人工模式下直接出示客服微信二维码。这里不发邮件。
     if is_explicit_transfer:
         database.set_retrieval_info(conversation_id, False, None, None, 0.0)
         # 客户此时还没补充说明具体想咨询的问题（question 字段还是"转人工"这句占位文本），
@@ -838,10 +892,7 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
             need_transfer_details=True,
         )
 
-    # 未命中题库（包括该产品尚未建立题库的情况）时，任何模式都不允许 AI 直接回复或编造答案，
-    # 统一转人工处理；只有确认命中题库时，才允许由 AI 直接回复（全AI模式）或生成建议（协同模式）。
-    # 转人工不会立刻发邮件提醒客服：只有客户在"人工客服正忙"提示下主动留下邮箱后才会发邮件，
-    # 避免客户还没留联系方式时就打扰客服；客服仍能在工作台的待处理队列里实时看到这条对话。
+    # 未命中题库时统一转人工。不发邮件；非全人工模式下，客户端等满 10 秒会出示微信二维码。
     # pending_matched 仅人机协同模式下可能为 True：题库已命中、AI 已生成建议并安排好自动发送倒计时，
     # 客户此时应看到"AI 思考中"而不是"转人工"提示；其余情况（未命中/全人工）都应显示转人工提示。
     pending_matched = False
@@ -943,7 +994,7 @@ def create_chat_message(req: ChatMessageCreateRequest) -> dict:
     跟刷新前看到的完全一致。session_id 是客户浏览器里的私有令牌，安全模型与
     /api/conversations/by-session 一致。"""
     role = req.role if req.role in ("user", "bot") else "bot"
-    kind = req.kind if req.kind in ("text", "waiting", "transfer_form", "email_form", "busy_note") else "text"
+    kind = req.kind if req.kind in ("text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr") else "text"
     message_id = database.add_chat_message(
         session_id=req.session_id,
         role=role,
@@ -959,7 +1010,7 @@ def create_chat_message(req: ChatMessageCreateRequest) -> dict:
 def update_chat_message(message_id: int, req: ChatMessageUpdateRequest) -> dict:
     """更新一条已落库的消息气泡（内容/类型/所属对话）。等待类气泡"先占位、后原地更新"：
     "AI 正在思考…"最终会被答案原地替换，DOM 里同一个气泡对应明细表里同一行。"""
-    kind = req.kind if req.kind in (None, "text", "waiting", "transfer_form", "email_form", "busy_note") else None
+    kind = req.kind if req.kind in (None, "text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr") else None
     database.update_chat_message(
         message_id=message_id,
         session_id=req.session_id,
@@ -1022,16 +1073,11 @@ async def leave_customer_email(conversation_id: int, req: LeaveEmailRequest) -> 
 
 @app.post("/api/conversations/{conversation_id}/transfer-question")
 async def submit_transfer_question(conversation_id: int, req: TransferQuestionRequest) -> dict:
-    """客户主动说"转人工"之后，补充说明具体想咨询的问题（必填，替换掉"转人工"这句没有实际
-    内容的占位提问，方便客服知道要处理什么）；邮箱选填，留下真实格式的邮箱才会真正发邮件通知
-    客服，不留邮箱则只更新问题内容、不触发邮件，客服仍能在工作台实时看到更新后的问题。"""
+    """客户主动说"转人工"之后，补充说明具体想咨询的问题（必填，替换掉"转人工"这句占位提问）。
+    不再接收邮箱：客户联系客服改走客户端直接展示的微信二维码。"""
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="请输入您想咨询的问题")
-
-    email = (req.email or "").strip()
-    if email and not _is_valid_email(email):
-        raise HTTPException(status_code=400, detail="请输入有效的邮箱地址，或留空")
 
     conversation = database.get_conversation(conversation_id)
     if conversation is None:
@@ -1043,8 +1089,7 @@ async def submit_transfer_question(conversation_id: int, req: TransferQuestionRe
 
     # 客户明确说"转人工"之后补充的这个具体问题，同样要过一遍"无关闲聊/低俗/违法/涉政等不当
     # 内容"判断——否则客户可以直接靠说一句"转人工"绕开题库检索这道判断，把无关或不当内容
-    # 硬推给人工客服处理。命中的话直接按无关闲聊处理并结束：不进入转人工等待状态、不发邮件
-    # 通知客服、不广播给工作台，客户端直接看到引导语，整个转人工流程到此终止。
+    # 硬推给人工客服处理。命中的话直接按无关闲聊处理并结束。
     if database.get_setting("skip_irrelevant_enabled", "true") == "true":
         if _is_irrelevant_question(question, conversation["product"], None):
             irrelevant_reply = _irrelevant_reply(conversation["product"])
@@ -1052,24 +1097,8 @@ async def submit_transfer_question(conversation_id: int, req: TransferQuestionRe
             database.mark_answered(conversation_id, irrelevant_reply)
             return {"success": True, "irrelevant": True, "answer": irrelevant_reply}
 
-    if email:
-        database.set_customer_email(conversation_id, email)
-
     conversation = database.get_conversation(conversation_id)
     await manager.broadcast({"type": "conversation_updated", "conversation": dict(conversation)})
-
-    # 全人工模式不需要邮件提醒（同上，客服已在工作台盯着处理）。
-    if email and conversation["mode_used"] != "manual":
-        asyncio.create_task(
-            _notify_customer_email_left(
-                conversation_id,
-                conversation["product"],
-                question,
-                conversation["mode_used"],
-                email,
-                database.get_visitor_no(conversation["session_id"]),
-            )
-        )
     return {"success": True, "irrelevant": False}
 
 

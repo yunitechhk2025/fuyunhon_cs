@@ -5,6 +5,7 @@ numpy
 xlrd
 openai
 fastapi
+python-multipart
 uvicorn
 bcrypt
 pyjwt
