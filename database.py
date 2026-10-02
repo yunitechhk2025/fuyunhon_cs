@@ -455,6 +455,21 @@ def get_daily_stats(start_utc: str, end_utc: str) -> dict:
         }
 
 
+def list_daily_questions(start_utc: str, end_utc: str) -> list:
+    """返回 [start_utc, end_utc) 内的全部提问，按时间顺序，供每日日报列出客户原话。"""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, session_id, question, product
+            FROM conversations
+            WHERE created_at >= ? AND created_at < ?
+            ORDER BY id ASC
+            """,
+            (start_utc, end_utc),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def list_session_messages(session_id: str) -> list:
     """返回某个用户会话下的全部提问/回复记录，按时间顺序排列，用于客服工作台的连续对话展示。"""
     with get_conn() as conn:

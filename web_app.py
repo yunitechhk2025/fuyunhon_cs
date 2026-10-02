@@ -581,9 +581,55 @@ def _daily_report_range_utc(now_hk: datetime) -> Tuple[str, str, str]:
     return start_utc, end_utc, yesterday_hk_midnight.strftime("%Y-%m-%d")
 
 
+def _daily_report_login_lines() -> list:
+    """日报里附上后台登录地址和账号。密码只在环境变量仍能登录时才写入邮件；
+    如果已经在工作台改过密码，数据库里只剩哈希，邮件里写不出新密码。"""
+    login_url = os.getenv("AGENT_LOGIN_URL", "https://ai.fuyunhon.com/agent").strip()
+    username = os.getenv("ADMIN_USERNAME", "admin").strip() or "admin"
+    password = os.getenv("ADMIN_PASSWORD", "")
+    lines = [
+        "后台登录",
+        f"链接：{login_url}",
+        f"用户名：{username}",
+    ]
+    agent_row = database.get_agent_by_username(username)
+    if agent_row and password and database.verify_password(password, agent_row["password_hash"]):
+        lines.append(f"密码：{password}")
+    elif agent_row:
+        lines.append("密码：已在工作台修改，请使用修改后的密码登录")
+    else:
+        lines.append("密码：未找到该管理员账号")
+    return lines
+
+
+def _build_daily_report_body(report_date_label: str, stats: dict, questions: list) -> str:
+    visitor_no_map = database.get_visitor_no_map()
+    lines = [
+        f"报表日期：{report_date_label}（香港时间 00:00-24:00）",
+        "",
+        *_daily_report_login_lines(),
+        "",
+        f"咨询用户数：{stats['user_count']} 人",
+        f"总对话条数：{stats['conversation_count']} 条",
+        f"转人工请求：{stats['handoff_count']} 次",
+        "",
+        "用户提问：",
+    ]
+    if not questions:
+        lines.append("（当天没有提问）")
+    else:
+        for item in questions:
+            label = PRODUCTS.get(item["product"], {}).get("label", item["product"] or "未知产品")
+            visitor_no = visitor_no_map.get(item["session_id"], 0)
+            visitor_label = f"访客{visitor_no}" if visitor_no else "未知访客"
+            question = (item["question"] or "").replace("\n", " ").strip()
+            lines.append(f"- 对话 #{item['id']}（{visitor_label} · {label}）：{question}")
+    return "\n".join(lines)
+
+
 async def _daily_report_loop() -> None:
     """每日数据日报：管理员可在工作台开启/关闭，并设置每天推送的时间点（香港时间，HH:MM）。
-    到点后统计"前一个香港日历日"的咨询用户数、总对话条数、转人工请求次数，通过邮件推送；
+    到点后统计前一个香港日历日的咨询数据，并附上后台登录信息和当天全部提问；
     用一个"今天是否已发送"的日期标记去重，避免同一天到点后被重复触发或重启后重复发送。"""
     while True:
         try:
@@ -603,13 +649,9 @@ async def _daily_report_loop() -> None:
 
             start_utc, end_utc, report_date_label = _daily_report_range_utc(now_hk)
             stats = database.get_daily_stats(start_utc, end_utc)
+            questions = database.list_daily_questions(start_utc, end_utc)
             subject = f"【{BRAND_NAME} AI 客服数据日报】{report_date_label}"
-            body = (
-                f"报表日期：{report_date_label}（香港时间 00:00-24:00）\n\n"
-                f"咨询用户数：{stats['user_count']} 人\n"
-                f"总对话条数：{stats['conversation_count']} 条\n"
-                f"转人工请求：{stats['handoff_count']} 次\n"
-            )
+            body = _build_daily_report_body(report_date_label, stats, questions)
             await asyncio.to_thread(send_email, subject, body, _notify_recipient(), **_smtp_overrides())
             database.set_setting("daily_report_last_sent_date", today_hk_str)
         except Exception as exc:  # noqa: BLE001
