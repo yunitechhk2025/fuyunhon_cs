@@ -659,29 +659,77 @@
         max-width: 80%;
       }
 
-      .compose-area {
-        margin: 6px 0 0 42px;
-        max-width: 66%;
-        background: #fff;
-        border: 1px solid #e6eaf2;
-        border-radius: 12px;
-        padding: 12px 14px;
+      .bubble-block.is-reply-target {
+        box-shadow: inset 3px 0 0 #009c84;
+        padding-left: 8px;
       }
 
-      .compose-area textarea {
+      /* 回复栏固定在当前会话面板底部，不跟着消息列表滚动。 */
+      #thread-composer-slot {
+        flex-shrink: 0;
+      }
+
+      .thread-composer {
+        flex-shrink: 0;
+        background: #fff;
+        border-top: 1px solid #e6eaf2;
+        padding: 12px 20px 14px;
+      }
+
+      .thread-composer.is-idle {
+        color: #94a1b8;
+        font-size: 13px;
+        text-align: center;
+        padding: 16px 20px;
+      }
+
+      .composer-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 8px;
+        font-size: 12px;
+        font-weight: 700;
+        color: #3d4a63;
+      }
+
+      .composer-switch {
+        max-width: 48%;
+        border: 1px solid #d7dfec;
+        border-radius: 8px;
+        padding: 4px 8px;
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        color: #172033;
+        background: #fff;
+      }
+
+      .composer-hint {
+        font-size: 12px;
+        color: #a3660b;
+        background: #fff6e8;
+        border: 1px solid #f3c46a;
+        border-radius: 8px;
+        padding: 6px 10px;
+        margin-bottom: 8px;
+      }
+
+      .thread-composer textarea {
         width: 100%;
-        min-height: 64px;
+        min-height: 72px;
+        max-height: 160px;
         border: 1px solid #d7dfec;
         border-radius: 10px;
         padding: 10px 12px;
         font: inherit;
         font-size: 14px;
         resize: vertical;
-        margin-bottom: 10px;
         outline: none;
       }
 
-      .compose-area textarea:focus {
+      .thread-composer textarea:focus {
         border-color: #009c84;
       }
 
@@ -689,6 +737,7 @@
         display: flex;
         gap: 10px;
         justify-content: flex-end;
+        margin-top: 8px;
       }
 
       .btn {
@@ -885,11 +934,18 @@
         .intent-wrap,
         .draft-wrap,
         .countdown-note,
-        .compose-area,
         .msg-meta,
         .msg-badges {
           margin-left: 0;
           max-width: 100%;
+        }
+
+        .thread-composer {
+          padding: 10px 12px 12px;
+        }
+
+        .composer-switch {
+          max-width: 58%;
         }
 
         .drawer {
@@ -1197,13 +1253,16 @@
       let activeFilter = "all";
       let searchKeyword = "";
 
-      // WebSocket 推送、5 秒兜底轮询都会触发整段消息列表重新渲染（renderThread），如果回复框的
-      // 内容完全依赖 DOM 现状，客服刚打几个字，下一次重新渲染就会把输入框整个替换掉、打的字全部
-      // 消失。这里用一个"草稿箱"按对话 id 缓存客服正在输入但还没发送的内容，重新渲染时优先取
-      // 草稿箱里的内容作为输入框初始值，发送成功或客服切走该对话后再清掉，避免草稿越攒越多。
+      // 底部回复栏按「问题编号」保存草稿。轮询会重绘消息列表，但只要光标还在回复栏里，
+      // 就不会拆掉这个输入框；失焦后重绘时优先用草稿，避免正在打的字被刷掉。
+      // 人机协同里预填的 AI 建议不算草稿：客服还没改过时，刷新仍显示最新建议。
       const composeDrafts = {};
+      // 当前底部栏对准的问题。仍在待回复列表里就保持不变；发出去或已不在列表里时，回到最早那条。
+      let composeTargetId = null;
+      let forceComposerRender = false;
 
-      // 回复框失焦后要补一次渲染（见 bindComposeActions），但这次渲染会整段替换 DOM。
+      // 回复栏失焦后要补一次渲染（见 bindComposerActions）。渲染会替换底部栏的 DOM，
+      // 所以如果客服正是点「发送回复」才失焦，补渲染要能被取消，避免按钮在松开前被换掉。
       // 如果客服正是点「发送回复」才导致的失焦，渲染一旦插在鼠标按下与松开之间，按钮就被换成
       // 了新节点，浏览器不认为这是一次完整点击，click 不触发。所以补渲染统一延迟一小段时间，
       // 点击事件真正跑起来时先把它取消掉。
@@ -1868,8 +1927,9 @@
           badgesHtml
         );
 
+        const replyTargetClass = String(item.id) === String(composeTargetId) ? " is-reply-target" : "";
         let html = `
-          <div class="bubble-block" data-msg-id="${item.id}">
+          <div class="bubble-block${replyTargetClass}" data-msg-id="${item.id}">
             <div class="bubble-row customer">
               <div class="bubble-avatar customer" title="客户">🧑</div>
               <div class="bubble customer">${escapeHtml(item.question)}</div>
@@ -1887,12 +1947,8 @@
               <div class="bubble agent">${escapeHtml(item.final_answer || "")}</div>
               <div class="bubble-avatar agent" title="${autoSent ? escapeHtml(item.answered_by_name) : "客服"}">${autoSent ? "🤖" : "🎧"}</div>
             </div>`;
-        } else {
-          // 人机协同模式下题库命中：AI 已经生成建议并进入自动发送倒计时，这类问题不算"转人工"，
-          // 不需要客服人工回复，所以不提供回复框——只有真正需要人工处理的问题（题库未命中/全人工
-          // 模式）才会走到下面的回复框分支。
-          const aiHandledInCollab = item.mode_used === "collab" && item.matched === 1;
-
+        } else if (item.ai_suggested_answer || (item.status === "pending" && item.mode_used === "collab" && item.auto_send_at)) {
+          // 建议和倒计时留在对话里当参考，真正可编辑的文字在底部回复栏。
           if (item.ai_suggested_answer) {
             html += `
               <div class="draft-wrap">
@@ -1905,12 +1961,6 @@
               <div class="countdown-note" data-deadline="${escapeHtml(item.auto_send_at)}">
                 ⏳ AI 建议将在 <span class="countdown-secs">--</span> 秒后自动发送给客户
               </div>`;
-          }
-          if (aiHandledInCollab) {
-            delete composeDrafts[item.id];
-          } else {
-            // 只要是需要人工处理的问题，都始终提供输入框，客服随时可以直接回复客户
-            html += composeAreaHtml(item);
           }
         }
 
@@ -1926,30 +1976,100 @@
       let lastThreadSessionId = null;
       const NEAR_BOTTOM_THRESHOLD_PX = 80;
 
-      function renderThread() {
-        // 客服正在回复框里输入时（包括中文输入法还没上屏的拼音候选词）跳过这次整段重渲染：
-        // WebSocket 推送、5 秒兜底轮询随时可能触发 renderThread，如果这时候把 innerHTML 整个
-        // 替换掉，输入框会变成一个全新的 DOM 节点——草稿箱只能恢复"已经敲下的字"，但输入法
-        // 里还没上屏的候选词是绑定在原来那个 DOM 节点上的，节点一没，候选词直接消失，
-        // 表现出来就是"打着字，打一半突然没了"。等客服点开别处（失焦）后再补一次渲染来追平。
-        const activeEl = document.activeElement;
-        if (activeEl && activeEl.matches && activeEl.matches("[data-answer-input]")) {
-          return;
-        }
+      // 底部栏要处理的问题：还没回复，且不是全 AI 已经命中、也不是打招呼/无关闲聊这类已自动处理的消息。
+      // 人机协同里命中并在倒计时的建议也算，客服可以改完提前发送。
+      function isReplyable(item) {
+        if (item.status !== "pending" && item.status !== "claimed") return false;
+        if (item.matched === 1 && SKIP_LABELS[item.matched_question]) return false;
+        if (item.mode_used === "auto" && item.matched === 1) return false;
+        return true;
+      }
 
+      function replyTargets() {
+        return sessionMessages.filter(isReplyable);
+      }
+
+      function activeReplyTarget(targets) {
+        if (!targets.length) return null;
+        const current = targets.find((item) => String(item.id) === String(composeTargetId));
+        return current || targets[0];
+      }
+
+      function questionSnippet(text) {
+        const value = String(text || "").replace(/\s+/g, " ").trim();
+        return value.length > 18 ? `${value.slice(0, 18)}…` : value;
+      }
+
+      function composerPrefill(item) {
+        if (Object.prototype.hasOwnProperty.call(composeDrafts, item.id)) {
+          return composeDrafts[item.id];
+        }
+        if (item.mode_used === "collab" && item.matched === 1 && item.ai_suggested_answer) {
+          return item.ai_suggested_answer;
+        }
+        return "";
+      }
+
+      function composerHasFocus() {
+        const activeEl = document.activeElement;
+        return !!(activeEl && activeEl.closest && activeEl.closest("#thread-composer-slot"));
+      }
+
+      function composerHtml(targets, active) {
+        if (!active) {
+          return `<div class="thread-composer is-idle">当前没有待人工回复的问题</div>`;
+        }
+        const collabCountdown = active.mode_used === "collab" && active.matched === 1 && active.ai_suggested_answer && active.auto_send_at;
+        const hint = collabCountdown
+          ? `<div class="composer-hint">已填入 AI 建议，可修改后发送；不点发送则到点仍自动发送原建议</div>`
+          : "";
+        const switcher =
+          targets.length > 1
+            ? `<select class="composer-switch" data-compose-switch>${targets
+                .map(
+                  (item) =>
+                    `<option value="${item.id}"${String(item.id) === String(active.id) ? " selected" : ""}>#${item.id} ${escapeHtml(questionSnippet(item.question))}</option>`
+                )
+                .join("")}</select>`
+            : "";
+        return `
+          <div class="thread-composer">
+            <div class="composer-meta">
+              <span>正在回复 #${active.id} · 共 ${targets.length} 条待处理</span>
+              ${switcher}
+            </div>
+            ${hint}
+            <textarea data-answer-input="${active.id}" placeholder="输入回复内容...">${escapeHtml(composerPrefill(active))}</textarea>
+            <div class="compose-actions">
+              <button class="btn btn-primary" type="button" data-action="answer" data-id="${active.id}">发送回复</button>
+            </div>
+          </div>`;
+      }
+
+      function renderThread() {
         const session = sessions.find((s) => s.session_id === selectedSessionId);
         if (!session) {
           lastThreadSessionId = null;
+          composeTargetId = null;
           threadEl.innerHTML = `<div class="thread-empty">从左侧选择一个用户，查看完整对话记录</div>`;
           return;
         }
 
         const isSessionSwitch = lastThreadSessionId !== selectedSessionId;
+        if (isSessionSwitch) composeTargetId = null;
+
+        const targets = replyTargets();
+        const active = activeReplyTarget(targets);
+        composeTargetId = active ? String(active.id) : null;
+
         const prevScrollEl = document.getElementById("thread-messages-scroll");
         const wasNearBottom =
           !prevScrollEl ||
           prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight <= NEAR_BOTTOM_THRESHOLD_PX;
         const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
+        // 光标在底部回复栏里时只重绘消息，不拆输入框，避免中文输入法还没上屏的字被刷掉。
+        const keepComposer = !forceComposerRender && !isSessionSwitch && !!prevScrollEl && composerHasFocus();
+        forceComposerRender = false;
 
         const header = `
           <div class="thread-header">
@@ -1963,15 +2083,25 @@
           </div>`;
 
         const messagesHtml = sessionMessages.map(renderMessageBlock).join("");
+        const composer = composerHtml(targets, active);
 
-        threadEl.innerHTML = `${header}<div class="thread-messages" id="thread-messages-scroll">${messagesHtml}</div>`;
-        bindComposeActions();
-        updateCountdowns();
-
-        const backBtn = document.getElementById("mobile-back-btn");
-        if (backBtn) {
-          backBtn.addEventListener("click", () => appLayoutEl.classList.remove("thread-open"));
+        if (!prevScrollEl || isSessionSwitch) {
+          threadEl.innerHTML = `${header}<div class="thread-messages" id="thread-messages-scroll">${messagesHtml}</div><div id="thread-composer-slot">${composer}</div>`;
+          bindComposerActions();
+        } else {
+          const headerEl = threadEl.querySelector(".thread-header");
+          if (headerEl) headerEl.outerHTML = header;
+          prevScrollEl.innerHTML = messagesHtml;
+          if (!keepComposer) {
+            const slot = document.getElementById("thread-composer-slot");
+            if (slot) {
+              slot.innerHTML = composer;
+              bindComposerActions();
+            }
+          }
         }
+        bindThreadHeader();
+        updateCountdowns();
 
         const scrollEl = document.getElementById("thread-messages-scroll");
         if (scrollEl) {
@@ -1985,74 +2115,77 @@
         lastThreadSessionId = selectedSessionId;
       }
 
-      function composeAreaHtml(item) {
-        // 始终只提供一个"发送回复"按钮：客服随时可以直接在这里输入内容并发送给客户，
-        // 不需要额外的认领/释放协作步骤。
-        // 草稿箱里如果有客服正在输入但还没发送的内容，优先用草稿箱的内容，不用 AI 建议覆盖掉。
-        const hasDraft = Object.prototype.hasOwnProperty.call(composeDrafts, item.id);
-        const prefill = hasDraft ? composeDrafts[item.id] : item.ai_suggested_answer || "";
-
-        return `
-          <div class="compose-area">
-            <textarea data-answer-input="${item.id}" placeholder="输入回复内容...">${escapeHtml(prefill)}</textarea>
-            <div class="compose-actions">
-              <button class="btn btn-primary" data-action="answer" data-id="${item.id}">发送回复</button>
-            </div>
-          </div>`;
+      function bindThreadHeader() {
+        const backBtn = document.getElementById("mobile-back-btn");
+        if (backBtn) {
+          backBtn.onclick = () => appLayoutEl.classList.remove("thread-open");
+        }
       }
 
-      function bindComposeActions() {
-        threadEl.querySelectorAll("[data-answer-input]").forEach((textarea) => {
+      function bindComposerActions() {
+        const slot = document.getElementById("thread-composer-slot");
+        if (!slot) return;
+
+        const textarea = slot.querySelector("[data-answer-input]");
+        if (textarea) {
           const id = textarea.getAttribute("data-answer-input");
-          // 客服每敲一个字都同步写入草稿箱，这样即使下一次轮询/推送把整段消息列表重新渲染掉，
-          // 重建出来的输入框也能读到草稿箱里的最新内容，不会出现"打字打到一半突然清空"的情况。
           textarea.addEventListener("input", () => {
             composeDrafts[id] = textarea.value;
           });
-          // 输入期间 renderThread 会跳过重渲染（见上面 renderThread 里的说明），失焦后主动
-          // 补一次渲染，把输入期间攒下的新消息/状态变化追平，不用等下一次轮询/推送。
-          // 但焦点如果是移到发送按钮上，这次补渲染必须跳过：渲染会整段替换 DOM，按钮在
-          // mouseup 之前就被换成新节点，click 不再触发，表现为"要点两次才发得出去"。
+          // 焦点还在回复栏内部（切问题、点发送）时不重绘输入框。
           textarea.addEventListener("blur", (event) => {
             const next = event.relatedTarget;
-            if (next && next.closest && next.closest("[data-action]")) return;
+            if (next && next.closest && next.closest("#thread-composer-slot")) return;
             scheduleBlurRender();
           });
-        });
+        }
 
-        threadEl.querySelectorAll("[data-action]").forEach((btn) => {
-          const id = btn.getAttribute("data-id");
-          // 三重保险，确保点一次就能发出去：
-          // 1) 阻止按下按钮时的默认焦点转移，回复框保持聚焦，压根不触发 blur（桌面端主路径）；
-          // 2) blur 里判断焦点去向，是发送按钮就不渲染（浏览器不支持上一条时兜底）；
-          // 3) 补渲染延迟执行，click 一跑起来就取消掉（触摸屏事件时序与鼠标不同，靠这条兜底）。
-          btn.addEventListener("mousedown", (event) => event.preventDefault());
-          btn.addEventListener("click", async () => {
-            cancelBlurRender();
-            try {
-              const textarea = document.querySelector(`[data-answer-input="${id}"]`);
-              if (!textarea) return;
-              const answer = textarea.value.trim();
-              if (!answer) {
-                showToast("请输入回复内容");
-                return;
-              }
-              await apiFetch(`/api/agent/answer/${id}`, {
-                method: "POST",
-                body: JSON.stringify({ answer }),
-              });
-              delete composeDrafts[id];
-              // 回复框此时还处于聚焦状态（见上面的 mousedown 处理），而 renderThread 碰到
-              // 聚焦中的回复框会跳过渲染，这里主动失焦，让刚发出去的回复立刻显示出来。
-              textarea.blur();
-              // 失焦本身又会排一次补渲染，而下面的 refreshAll 马上就会渲染，取消掉避免重复。
-              cancelBlurRender();
-              showToast("回复已发送");
-              await refreshAll();
-            } catch (err) {
-              showToast(err.message);
-            }
+        const switcher = slot.querySelector("[data-compose-switch]");
+        if (switcher) {
+          switcher.addEventListener("change", () => {
+            const leaving = slot.querySelector("[data-answer-input]");
+            if (leaving) composeDrafts[leaving.getAttribute("data-answer-input")] = leaving.value;
+            composeTargetId = switcher.value;
+            forceComposerRender = true;
+            renderThread();
           });
+        }
+
+        const btn = slot.querySelector("[data-action='answer']");
+        if (!btn) return;
+        const id = btn.getAttribute("data-id");
+        // 按下发送时不把焦点从输入框挪走，避免失焦重绘把按钮换成新节点、要点两次。
+        btn.addEventListener("mousedown", (event) => event.preventDefault());
+        btn.addEventListener("click", async () => {
+          cancelBlurRender();
+          const current = slot.querySelector(`[data-answer-input="${id}"]`);
+          if (!current) return;
+          const answer = current.value.trim();
+          if (!answer) {
+            showToast("请输入回复内容");
+            return;
+          }
+          try {
+            await apiFetch(`/api/agent/answer/${id}`, {
+              method: "POST",
+              body: JSON.stringify({ answer }),
+            });
+            delete composeDrafts[id];
+            composeTargetId = null;
+            current.blur();
+            cancelBlurRender();
+            showToast("回复已发送");
+            await refreshAll();
+          } catch (err) {
+            showToast(err.message);
+            if (String(err.message).includes("已被回复")) {
+              delete composeDrafts[id];
+              composeTargetId = null;
+              current.blur();
+              cancelBlurRender();
+              await refreshAll();
+            }
+          }
         });
       }
 
