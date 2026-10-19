@@ -659,11 +659,6 @@
         max-width: 80%;
       }
 
-      .bubble-block.is-reply-target {
-        box-shadow: inset 3px 0 0 #009c84;
-        padding-left: 8px;
-      }
-
       /* 回复栏固定在当前会话面板底部，不跟着消息列表滚动。 */
       #thread-composer-slot {
         flex-shrink: 0;
@@ -681,29 +676,6 @@
         font-size: 13px;
         text-align: center;
         padding: 16px 20px;
-      }
-
-      .composer-meta {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        margin-bottom: 8px;
-        font-size: 12px;
-        font-weight: 700;
-        color: #3d4a63;
-      }
-
-      .composer-switch {
-        max-width: 48%;
-        border: 1px solid #d7dfec;
-        border-radius: 8px;
-        padding: 4px 8px;
-        font: inherit;
-        font-size: 12px;
-        font-weight: 600;
-        color: #172033;
-        background: #fff;
       }
 
       .composer-hint {
@@ -942,10 +914,6 @@
 
         .thread-composer {
           padding: 10px 12px 12px;
-        }
-
-        .composer-switch {
-          max-width: 58%;
         }
 
         .drawer {
@@ -1259,7 +1227,6 @@
       const composeDrafts = {};
       // 当前底部栏对准的问题。仍在待回复列表里就保持不变；发出去或已不在列表里时，回到最早那条。
       let composeTargetId = null;
-      let forceComposerRender = false;
 
       // 回复栏失焦后要补一次渲染（见 bindComposerActions）。渲染会替换底部栏的 DOM，
       // 所以如果客服正是点「发送回复」才失焦，补渲染要能被取消，避免按钮在松开前被换掉。
@@ -1927,9 +1894,8 @@
           badgesHtml
         );
 
-        const replyTargetClass = String(item.id) === String(composeTargetId) ? " is-reply-target" : "";
         let html = `
-          <div class="bubble-block${replyTargetClass}" data-msg-id="${item.id}">
+          <div class="bubble-block" data-msg-id="${item.id}">
             <div class="bubble-row customer">
               <div class="bubble-avatar customer" title="客户">🧑</div>
               <div class="bubble customer">${escapeHtml(item.question)}</div>
@@ -1995,11 +1961,6 @@
         return current || targets[0];
       }
 
-      function questionSnippet(text) {
-        const value = String(text || "").replace(/\s+/g, " ").trim();
-        return value.length > 18 ? `${value.slice(0, 18)}…` : value;
-      }
-
       function composerPrefill(item) {
         if (Object.prototype.hasOwnProperty.call(composeDrafts, item.id)) {
           return composeDrafts[item.id];
@@ -2023,21 +1984,9 @@
         const hint = collabCountdown
           ? `<div class="composer-hint">已填入 AI 建议，可修改后发送；不点发送则到点仍自动发送原建议</div>`
           : "";
-        const switcher =
-          targets.length > 1
-            ? `<select class="composer-switch" data-compose-switch>${targets
-                .map(
-                  (item) =>
-                    `<option value="${item.id}"${String(item.id) === String(active.id) ? " selected" : ""}>#${item.id} ${escapeHtml(questionSnippet(item.question))}</option>`
-                )
-                .join("")}</select>`
-            : "";
+        // 只放一个输入框：发送默认落到最早那条还没回复的问题，不在界面上展示编号。
         return `
           <div class="thread-composer">
-            <div class="composer-meta">
-              <span>正在回复 #${active.id} · 共 ${targets.length} 条待处理</span>
-              ${switcher}
-            </div>
             ${hint}
             <textarea data-answer-input="${active.id}" placeholder="输入回复内容...">${escapeHtml(composerPrefill(active))}</textarea>
             <div class="compose-actions">
@@ -2068,8 +2017,7 @@
           prevScrollEl.scrollHeight - prevScrollEl.scrollTop - prevScrollEl.clientHeight <= NEAR_BOTTOM_THRESHOLD_PX;
         const prevScrollTop = prevScrollEl ? prevScrollEl.scrollTop : 0;
         // 光标在底部回复栏里时只重绘消息，不拆输入框，避免中文输入法还没上屏的字被刷掉。
-        const keepComposer = !forceComposerRender && !isSessionSwitch && !!prevScrollEl && composerHasFocus();
-        forceComposerRender = false;
+        const keepComposer = !isSessionSwitch && !!prevScrollEl && composerHasFocus();
 
         const header = `
           <div class="thread-header">
@@ -2137,17 +2085,6 @@
             const next = event.relatedTarget;
             if (next && next.closest && next.closest("#thread-composer-slot")) return;
             scheduleBlurRender();
-          });
-        }
-
-        const switcher = slot.querySelector("[data-compose-switch]");
-        if (switcher) {
-          switcher.addEventListener("change", () => {
-            const leaving = slot.querySelector("[data-answer-input]");
-            if (leaving) composeDrafts[leaving.getAttribute("data-answer-input")] = leaving.value;
-            composeTargetId = switcher.value;
-            forceComposerRender = true;
-            renderThread();
           });
         }
 
