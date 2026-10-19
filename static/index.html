@@ -707,6 +707,8 @@
         recordingEnabled = false;
         try {
           msgItems.forEach((row) => {
+            // 客服主动发的消息已经在明细里了，记下最大 id，轮询只取这之后的新消息。
+            if (row.kind === "agent_push" && row.id > lastPushId) lastPushId = row.id;
             const conv = row.conversation_id ? convById[row.conversation_id] : null;
 
             // 旧版「请描述具体问题」表单不再恢复。后面如果已经有二维码就跳过这句；
@@ -821,8 +823,44 @@
         }
       }
 
+      // 客服在工作台底部回复栏里主动发来的消息（不挂在任何一条提问下面）。客户端每隔几秒按
+      // 会话增量拉一次；这些消息在服务端落库时就已经写进明细，这里只显示、不再记一遍。
+      let lastPushId = 0;
+      let pushPollingStarted = false;
+
       initProducts();
-      restoreHistory();
+      restoreHistory().then(startPushPolling);
+
+      function startPushPolling() {
+        if (pushPollingStarted) return;
+        pushPollingStarted = true;
+        (async function loop() {
+          while (true) {
+            await new Promise((resolve) => setTimeout(resolve, 3000));
+            const sid = sessionStorage.getItem(SESSION_KEY);
+            if (!sid) continue;
+            try {
+              const res = await fetch(
+                `/api/chat-messages/by-session/${encodeURIComponent(sid)}/pushes?after_id=${lastPushId}`
+              );
+              if (!res.ok) continue;
+              const items = ((await res.json()) || {}).items || [];
+              items.forEach((row) => {
+                if (row.id <= lastPushId) return;
+                lastPushId = row.id;
+                recordingEnabled = false;
+                try {
+                  addMessage(row.content || "", "bot");
+                } finally {
+                  recordingEnabled = true;
+                }
+              });
+            } catch (err) {
+              // 网络抖动时静默重试
+            }
+          }
+        })();
+      }
 
       async function ask(message) {
         const res = await fetch("/api/ask", {

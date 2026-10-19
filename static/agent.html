@@ -671,13 +671,6 @@
         padding: 12px 20px 14px;
       }
 
-      .thread-composer.is-idle {
-        color: #94a1b8;
-        font-size: 13px;
-        text-align: center;
-        padding: 16px 20px;
-      }
-
       .composer-hint {
         font-size: 12px;
         color: #a3660b;
@@ -1218,6 +1211,7 @@
       let sessions = []; // 按用户（session_id）分组的会话摘要列表
       let selectedSessionId = null;
       let sessionMessages = []; // 当前打开会话的全部提问/回复，按时间顺序
+      let sessionPushes = []; // 当前会话里客服主动发给客户的消息（不挂在任何提问下面）
       let activeFilter = "all";
       let searchKeyword = "";
 
@@ -1976,15 +1970,29 @@
         return !!(activeEl && activeEl.closest && activeEl.closest("#thread-composer-slot"));
       }
 
+      // 没有待回复问题时，草稿按会话存，键用 "session:<id>"，跟按问题存的草稿分开。
+      function pushDraftKey() {
+        return `session:${selectedSessionId}`;
+      }
+
+      // 回复栏任何时候都在。有待回复的问题就回那条（默认最早一条）；没有的话，发出去的是
+      // 客服主动给这个客户的一条消息，不改变任何提问的状态。
       function composerHtml(targets, active) {
         if (!active) {
-          return `<div class="thread-composer is-idle">当前没有待人工回复的问题</div>`;
+          const key = pushDraftKey();
+          const draft = Object.prototype.hasOwnProperty.call(composeDrafts, key) ? composeDrafts[key] : "";
+          return `
+            <div class="thread-composer">
+              <textarea data-answer-input="${escapeHtml(key)}" placeholder="输入要发给客户的内容...">${escapeHtml(draft)}</textarea>
+              <div class="compose-actions">
+                <button class="btn btn-primary" type="button" data-action="push" data-id="${escapeHtml(key)}">发送</button>
+              </div>
+            </div>`;
         }
         const collabCountdown = active.mode_used === "collab" && active.matched === 1 && active.ai_suggested_answer && active.auto_send_at;
         const hint = collabCountdown
           ? `<div class="composer-hint">已填入 AI 建议，可修改后发送；不点发送则到点仍自动发送原建议</div>`
           : "";
-        // 只放一个输入框：发送默认落到最早那条还没回复的问题，不在界面上展示编号。
         return `
           <div class="thread-composer">
             ${hint}
@@ -1993,6 +2001,40 @@
               <button class="btn btn-primary" type="button" data-action="answer" data-id="${active.id}">发送回复</button>
             </div>
           </div>`;
+      }
+
+      // 客服主动发的消息按时间插进对话里：排在「提问时间不晚于它」的最后一条提问后面。
+      function renderPushBlock(push) {
+        return `
+          <div class="bubble-block" data-push-id="${push.id}">
+            <div class="bubble-row agent">
+              <div class="bubble agent">${escapeHtml(push.content || "")}</div>
+              <div class="bubble-avatar agent" title="${escapeHtml(push.sender_name || "客服")}">🎧</div>
+            </div>
+            <div class="msg-meta" style="text-align: right; margin-left: 0;">
+              <span>${escapeHtml(push.sender_name || "客服")} 主动发送 · ${formatBeijingTime(push.created_at)}</span>
+            </div>
+          </div>`;
+      }
+
+      function renderThreadMessages() {
+        const pushes = (sessionPushes || []).slice().sort((a, b) => (a.created_at > b.created_at ? 1 : a.created_at < b.created_at ? -1 : a.id - b.id));
+        let html = "";
+        let p = 0;
+        // 排在第一条提问前面的（理论上不会有）也一并输出。
+        sessionMessages.forEach((item, idx) => {
+          const next = sessionMessages[idx + 1];
+          html += renderMessageBlock(item);
+          while (p < pushes.length && (!next || pushes[p].created_at < next.created_at)) {
+            html += renderPushBlock(pushes[p]);
+            p += 1;
+          }
+        });
+        while (p < pushes.length) {
+          html += renderPushBlock(pushes[p]);
+          p += 1;
+        }
+        return html;
       }
 
       function renderThread() {
@@ -2030,7 +2072,7 @@
             </div>
           </div>`;
 
-        const messagesHtml = sessionMessages.map(renderMessageBlock).join("");
+        const messagesHtml = renderThreadMessages();
         const composer = composerHtml(targets, active);
 
         if (!prevScrollEl || isSessionSwitch) {
@@ -2088,39 +2130,49 @@
           });
         }
 
-        const btn = slot.querySelector("[data-action='answer']");
+        const btn = slot.querySelector("[data-action]");
         if (!btn) return;
+        const action = btn.getAttribute("data-action");
         const id = btn.getAttribute("data-id");
         // 按下发送时不把焦点从输入框挪走，避免失焦重绘把按钮换成新节点、要点两次。
         btn.addEventListener("mousedown", (event) => event.preventDefault());
         btn.addEventListener("click", async () => {
           cancelBlurRender();
-          const current = slot.querySelector(`[data-answer-input="${id}"]`);
-          if (!current) return;
-          const answer = current.value.trim();
-          if (!answer) {
-            showToast("请输入回复内容");
+          const current = slot.querySelector("[data-answer-input]");
+          if (!current || current.getAttribute("data-answer-input") !== id) return;
+          const text = current.value.trim();
+          if (!text) {
+            showToast("请输入内容");
             return;
           }
-          try {
-            await apiFetch(`/api/agent/answer/${id}`, {
-              method: "POST",
-              body: JSON.stringify({ answer }),
-            });
+          const finish = async () => {
             delete composeDrafts[id];
             composeTargetId = null;
             current.blur();
             cancelBlurRender();
-            showToast("回复已发送");
             await refreshAll();
+          };
+          try {
+            if (action === "push") {
+              await apiFetch(`/api/agent/sessions/${encodeURIComponent(selectedSessionId)}/message`, {
+                method: "POST",
+                body: JSON.stringify({ content: text }),
+              });
+              showToast("已发送给客户");
+            } else {
+              await apiFetch(`/api/agent/answer/${id}`, {
+                method: "POST",
+                body: JSON.stringify({ answer: text }),
+              });
+              showToast("回复已发送");
+            }
+            await finish();
           } catch (err) {
             showToast(err.message);
             if (String(err.message).includes("已被回复")) {
-              delete composeDrafts[id];
-              composeTargetId = null;
-              current.blur();
-              cancelBlurRender();
-              await refreshAll();
+              // 这条刚被别的客服/自动发送回掉了：把客服打的内容挪到会话草稿，刷新后仍在栏里，可直接当主动消息发出。
+              composeDrafts[pushDraftKey()] = text;
+              await finish();
             }
           }
         });
@@ -2142,6 +2194,7 @@
         try {
           const data = await apiFetch(`/api/agent/sessions/${encodeURIComponent(sessionId)}`);
           sessionMessages = data.items || [];
+          sessionPushes = data.pushes || [];
           renderThread();
         } catch (err) {
           showToast(err.message);

@@ -85,6 +85,10 @@ class AnswerRequest(BaseModel):
     answer: str
 
 
+class AgentPushRequest(BaseModel):
+    content: str
+
+
 class ModeRequest(BaseModel):
     mode: str
 
@@ -1065,6 +1069,13 @@ def list_chat_messages_by_session(session_id: str) -> dict:
     return {"items": database.list_chat_messages(session_id)}
 
 
+@app.get("/api/chat-messages/by-session/{session_id}/pushes")
+def list_agent_pushes_by_session(session_id: str, after_id: int = 0) -> dict:
+    """客户端每隔几秒拉一次：客服在工作台主动发来的消息（不挂在任何一条提问下面）。
+    传 after_id 只取还没显示过的。"""
+    return {"items": database.list_agent_pushes(session_id, after_id)}
+
+
 @app.get("/api/conversations/{conversation_id}")
 def get_conversation_status(conversation_id: int) -> dict:
     conversation = database.get_conversation(conversation_id)
@@ -1193,8 +1204,28 @@ def agent_sessions(agent: dict = Depends(get_current_agent)) -> dict:
 
 @app.get("/api/agent/sessions/{session_id}")
 def agent_session_messages(session_id: str, agent: dict = Depends(get_current_agent)) -> dict:
-    """某个用户会话下的全部提问/回复，按时间顺序返回，用于渲染连续对话。"""
-    return {"items": database.list_session_messages(session_id)}
+    """某个用户会话下的全部提问/回复，按时间顺序返回，用于渲染连续对话。
+    pushes 是客服主动发给客户、不挂在任何提问下面的消息，工作台按时间插在对话里展示。"""
+    return {
+        "items": database.list_session_messages(session_id),
+        "pushes": database.list_agent_pushes(session_id),
+    }
+
+
+@app.post("/api/agent/sessions/{session_id}/message")
+async def agent_push_message(
+    session_id: str, req: AgentPushRequest, agent: dict = Depends(get_current_agent)
+) -> dict:
+    """底部回复栏在没有待回复问题时的发送路径：客服主动给这个客户发一条消息。
+    不改变任何提问的状态，客户端通过按会话轮询收到。"""
+    content = req.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="消息内容不能为空")
+    if not database.session_exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    message_id = database.add_agent_push(session_id, content[:4000], agent["display_name"])
+    await manager.broadcast({"type": "agent_push", "session_id": session_id, "id": message_id})
+    return {"success": True, "id": message_id}
 
 
 @app.post("/api/agent/answer/{conversation_id}")

@@ -116,6 +116,9 @@ def init_db() -> None:
         # 客服"而不是"已收到您的问题，正在为您转接人工客服"），否则刷新后会显示成一句跟当时
         # 实际发生的事情不符的话，看起来像是"变成另一个界面"。
         _add_column_if_missing(conn, "conversations", "is_explicit_transfer", "INTEGER DEFAULT 0")
+        # 客服在工作台底部回复栏里、没有待回复问题时主动发给客户的消息（kind='agent_push'），
+        # 记下是哪位客服发的，工作台里展示用。
+        _add_column_if_missing(conn, "chat_messages", "sender_name", "TEXT")
 
         row = conn.execute("SELECT value FROM settings WHERE key = 'global_mode'").fetchone()
         if row is None:
@@ -562,5 +565,45 @@ def list_chat_messages(session_id: str) -> list:
             "SELECT id, conversation_id, role, kind, content FROM chat_messages "
             "WHERE session_id = ? ORDER BY sort_key ASC, id ASC",
             (session_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------------- 客服主动发给客户的消息 ----------------
+
+
+def session_exists(session_id: str) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM conversations WHERE session_id = ? LIMIT 1", (session_id,)
+        ).fetchone()
+        return row is not None
+
+
+def add_agent_push(session_id: str, content: str, sender_name: str) -> int:
+    """客服在没有待回复问题时主动发给客户的一条消息。直接写进 chat_messages（kind='agent_push'），
+    客户端按会话轮询取走，刷新页面时跟其他气泡一起原样重放。"""
+    with get_conn() as conn:
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(sort_key), 0) AS k FROM chat_messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        cursor = conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, conversation_id, role, kind, content, sort_key, sender_name)
+            VALUES (?, NULL, 'bot', 'agent_push', ?, ?, ?)
+            """,
+            (session_id, content, max_row["k"] + 1, sender_name),
+        )
+        return cursor.lastrowid
+
+
+def list_agent_pushes(session_id: str, after_id: int = 0) -> list:
+    """某个会话里客服主动发的消息，按时间顺序；after_id 用于客户端增量轮询。"""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, content, sender_name, created_at FROM chat_messages "
+            "WHERE session_id = ? AND kind = 'agent_push' AND id > ? ORDER BY id ASC",
+            (session_id, after_id),
         ).fetchall()
         return [dict(r) for r in rows]
