@@ -749,12 +749,141 @@
       }
 
       .drawer {
-        width: 480px;
+        width: 560px;
         max-height: 82vh;
         overflow-y: auto;
         background: #fff;
         border-radius: 16px;
         padding: 24px 26px;
+      }
+
+      .faq-toolbar {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+        align-items: center;
+      }
+
+      .faq-toolbar select,
+      .faq-toolbar input {
+        padding: 9px 10px;
+        border: 1px solid #d7dfec;
+        border-radius: 8px;
+        font-size: 13px;
+      }
+
+      .faq-toolbar select {
+        min-width: 180px;
+      }
+
+      .faq-toolbar input[type="search"] {
+        flex: 1;
+        min-width: 160px;
+      }
+
+      .faq-count {
+        font-size: 12px;
+        color: #94a1b8;
+        margin: 0 0 8px;
+      }
+
+      .faq-list {
+        list-style: none;
+        padding: 0;
+        margin: 0 0 12px;
+        max-height: 260px;
+        overflow-y: auto;
+        border: 1px solid #eef1f7;
+        border-radius: 10px;
+      }
+
+      .faq-list li {
+        padding: 10px 12px;
+        border-bottom: 1px solid #f0f2f7;
+        font-size: 13px;
+      }
+
+      .faq-list li:last-child {
+        border-bottom: 0;
+      }
+
+      .faq-list .faq-q {
+        font-weight: 600;
+        color: #172033;
+        margin-bottom: 4px;
+        line-height: 1.45;
+      }
+
+      .faq-list .faq-a {
+        color: #6b7686;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+
+      .faq-list .faq-meta {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+        margin-top: 8px;
+        font-size: 12px;
+        color: #94a1b8;
+      }
+
+      .faq-list .faq-actions {
+        margin-left: auto;
+        display: flex;
+        gap: 6px;
+      }
+
+      .faq-list .faq-actions button {
+        border: 0;
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+
+      .faq-form textarea,
+      .faq-form input {
+        width: 100%;
+        padding: 9px 10px;
+        border: 1px solid #d7dfec;
+        border-radius: 8px;
+        font-size: 13px;
+        margin-bottom: 8px;
+        font-family: inherit;
+      }
+
+      .faq-form textarea {
+        min-height: 88px;
+        resize: vertical;
+      }
+
+      .faq-form-row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+        margin-bottom: 8px;
+      }
+
+      .faq-form-row input[type="text"] {
+        flex: 1;
+        min-width: 120px;
+        margin-bottom: 0;
+      }
+
+      .faq-empty {
+        padding: 18px 12px;
+        text-align: center;
+        color: #94a1b8;
+        font-size: 13px;
       }
 
       .drawer h3 {
@@ -1117,6 +1246,35 @@
           </div>
         </div>
 
+        <div id="admin-faq-section" style="display: none;">
+          <h4>题库问答管理</h4>
+          <p style="font-size: 12px; color: #94a1b8; margin: 0 0 10px; line-height: 1.6;">
+            在这里增删改查各产品题库。首次启动会从 Excel 导入现有问答；之后以后台这里为准，保存后立即重建检索索引。
+          </p>
+          <div class="faq-toolbar">
+            <select id="faq-product-select"></select>
+            <input id="faq-search-input" type="search" placeholder="搜索问题/答案" />
+            <button class="btn btn-secondary" id="faq-refresh-btn" type="button">刷新</button>
+          </div>
+          <div class="faq-count" id="faq-count">加载中...</div>
+          <ul class="faq-list" id="faq-list"></ul>
+          <div class="faq-form">
+            <input type="hidden" id="faq-edit-id" value="" />
+            <div class="faq-form-row">
+              <input id="faq-serial-input" type="text" placeholder="序号（可选，填「公共」表示跨产品共用）" />
+              <label style="display: flex; align-items: center; gap: 5px; font-size: 13px; color: #6b7686; white-space: nowrap;">
+                <input id="faq-shared-input" type="checkbox" /> 跨产品共用
+              </label>
+            </div>
+            <input id="faq-question-input" type="text" placeholder="咨询问题" />
+            <textarea id="faq-answer-input" placeholder="解答（会按原文回复客户）"></textarea>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button class="btn btn-primary" id="faq-save-btn" type="button">新增问答</button>
+              <button class="btn btn-secondary" id="faq-reset-btn" type="button">清空表单</button>
+            </div>
+          </div>
+        </div>
+
         <div id="admin-agents-section" style="display: none;">
           <h4>客服账号管理（管理员）</h4>
           <ul class="agents-list" id="agents-list"></ul>
@@ -1187,6 +1345,19 @@
       const saveDailyReportBtn = document.getElementById("save-daily-report-btn");
       const adminIrrelevantSection = document.getElementById("admin-irrelevant-section");
       const irrelevantToggleBtn = document.getElementById("irrelevant-toggle-btn");
+      const adminFaqSection = document.getElementById("admin-faq-section");
+      const faqProductSelect = document.getElementById("faq-product-select");
+      const faqSearchInput = document.getElementById("faq-search-input");
+      const faqRefreshBtn = document.getElementById("faq-refresh-btn");
+      const faqCountEl = document.getElementById("faq-count");
+      const faqListEl = document.getElementById("faq-list");
+      const faqEditIdInput = document.getElementById("faq-edit-id");
+      const faqSerialInput = document.getElementById("faq-serial-input");
+      const faqSharedInput = document.getElementById("faq-shared-input");
+      const faqQuestionInput = document.getElementById("faq-question-input");
+      const faqAnswerInput = document.getElementById("faq-answer-input");
+      const faqSaveBtn = document.getElementById("faq-save-btn");
+      const faqResetBtn = document.getElementById("faq-reset-btn");
       const adminAgentsSection = document.getElementById("admin-agents-section");
       const agentsList = document.getElementById("agents-list");
       const toastEl = document.getElementById("toast");
@@ -1366,6 +1537,7 @@
         mainView.style.display = "flex";
         whoName.textContent = `🎧 ${agent.displayName}（${agent.role === "admin" ? "管理员" : "客服"}）`;
         adminAgentsSection.style.display = agent.role === "admin" ? "block" : "none";
+        adminFaqSection.style.display = agent.role === "admin" ? "block" : "none";
         adminTimeoutSection.style.display = agent.role === "admin" ? "block" : "none";
         adminReminderSection.style.display = agent.role === "admin" ? "block" : "none";
         adminDailyReportSection.style.display = agent.role === "admin" ? "block" : "none";
@@ -1385,6 +1557,8 @@
           refreshNotifyEmail();
           refreshWechatQrPreview();
           refreshSmtpSettings();
+          initFaqProductSelect();
+          refreshFaqList();
         }
         connectWebSocket(token);
       }
@@ -2205,6 +2379,152 @@
         await refreshSessions();
         if (selectedSessionId) await loadSessionMessages(selectedSessionId);
       }
+
+      // ---------------- 管理员：题库问答 ----------------
+
+      let faqItemsCache = [];
+      let faqSearchTimer = null;
+
+      function initFaqProductSelect() {
+        const options = Object.entries(PRODUCT_META)
+          .map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`)
+          .join("");
+        faqProductSelect.innerHTML =
+          options ||
+          `<option value="azelaic_cream">澳洲肤润康 杜鹃花酸乳霜</option><option value="urea_hand_cream">澳洲肤润康 10%尿素护手霜</option>`;
+        if (!faqProductSelect.value) {
+          faqProductSelect.value = "azelaic_cream";
+        }
+      }
+
+      function resetFaqForm() {
+        faqEditIdInput.value = "";
+        faqSerialInput.value = "";
+        faqSharedInput.checked = false;
+        faqQuestionInput.value = "";
+        faqAnswerInput.value = "";
+        faqSaveBtn.textContent = "新增问答";
+      }
+
+      function fillFaqForm(item) {
+        faqEditIdInput.value = String(item.id);
+        faqSerialInput.value = item.serial || "";
+        faqSharedInput.checked = !!item.shared;
+        faqQuestionInput.value = item.question || "";
+        faqAnswerInput.value = item.answer || "";
+        faqSaveBtn.textContent = "保存修改";
+        faqQuestionInput.focus();
+      }
+
+      function renderFaqList(items) {
+        faqItemsCache = items || [];
+        faqCountEl.textContent = `共 ${faqItemsCache.length} 条`;
+        if (!faqItemsCache.length) {
+          faqListEl.innerHTML = `<li class="faq-empty">暂无问答，可在下方新增</li>`;
+          return;
+        }
+        faqListEl.innerHTML = faqItemsCache
+          .map((item) => {
+            const serial = item.serial ? `#${escapeHtml(String(item.serial))} ` : "";
+            const shared = item.shared ? "· 共用" : "";
+            return `<li data-id="${item.id}">
+              <div class="faq-q">${serial}${escapeHtml(item.question || "")}</div>
+              <div class="faq-a">${escapeHtml(item.answer || "")}</div>
+              <div class="faq-meta">
+                <span>ID ${item.id}${shared}</span>
+                <div class="faq-actions">
+                  <button type="button" class="btn-secondary faq-edit-btn" data-id="${item.id}">编辑</button>
+                  <button type="button" class="btn-danger faq-delete-btn" data-id="${item.id}">删除</button>
+                </div>
+              </div>
+            </li>`;
+          })
+          .join("");
+      }
+
+      async function refreshFaqList() {
+        const productId = faqProductSelect.value || "azelaic_cream";
+        const q = (faqSearchInput.value || "").trim();
+        faqCountEl.textContent = "加载中...";
+        try {
+          const params = new URLSearchParams({ product_id: productId });
+          if (q) params.set("q", q);
+          const data = await apiFetch(`/api/agent/faq?${params.toString()}`);
+          renderFaqList(data.items || []);
+        } catch (err) {
+          faqCountEl.textContent = "加载失败";
+          faqListEl.innerHTML = `<li class="faq-empty">${escapeHtml(err.message || "加载失败")}</li>`;
+        }
+      }
+
+      faqProductSelect.addEventListener("change", () => {
+        resetFaqForm();
+        refreshFaqList();
+      });
+      faqRefreshBtn.addEventListener("click", () => refreshFaqList());
+      faqSearchInput.addEventListener("input", () => {
+        clearTimeout(faqSearchTimer);
+        faqSearchTimer = setTimeout(() => refreshFaqList(), 250);
+      });
+      faqResetBtn.addEventListener("click", () => resetFaqForm());
+
+      faqListEl.addEventListener("click", async (event) => {
+        const editBtn = event.target.closest(".faq-edit-btn");
+        const deleteBtn = event.target.closest(".faq-delete-btn");
+        if (editBtn) {
+          const id = Number(editBtn.getAttribute("data-id"));
+          const item = faqItemsCache.find((x) => x.id === id);
+          if (item) fillFaqForm(item);
+          return;
+        }
+        if (deleteBtn) {
+          const id = Number(deleteBtn.getAttribute("data-id"));
+          if (!id || !confirm("确认删除这条问答？删除后检索索引会立即更新。")) return;
+          try {
+            await apiFetch(`/api/agent/faq/${id}`, { method: "DELETE" });
+            showToast("已删除");
+            if (String(faqEditIdInput.value) === String(id)) resetFaqForm();
+            refreshFaqList();
+          } catch (err) {
+            showToast(err.message);
+          }
+        }
+      });
+
+      faqSaveBtn.addEventListener("click", async () => {
+        const productId = faqProductSelect.value || "azelaic_cream";
+        const question = faqQuestionInput.value.trim();
+        const answer = faqAnswerInput.value.trim();
+        const serial = faqSerialInput.value.trim();
+        const shared = faqSharedInput.checked;
+        const editId = faqEditIdInput.value.trim();
+        if (!question || !answer) {
+          showToast("请填写问题和答案");
+          return;
+        }
+        faqSaveBtn.disabled = true;
+        try {
+          if (editId) {
+            await apiFetch(`/api/agent/faq/${editId}`, {
+              method: "PUT",
+              body: JSON.stringify({ question, answer, serial, shared }),
+            });
+            showToast("已保存修改");
+          } else {
+            await apiFetch("/api/agent/faq", {
+              method: "POST",
+              body: JSON.stringify({ product_id: productId, question, answer, serial, shared }),
+            });
+            showToast("已新增问答");
+          }
+          resetFaqForm();
+          refreshFaqList();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          faqSaveBtn.disabled = false;
+        }
+      });
 
       // ---------------- 管理员：客服账号 ----------------
 
