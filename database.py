@@ -89,6 +89,21 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_conversations_status ON conversations(status);
             CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id);
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, sort_key);
+
+            -- 题库问答：管理员可在工作台增删改查；启动时若某产品还没有记录，会从 Excel 种子导入。
+            CREATE TABLE IF NOT EXISTS faq_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                product_id TEXT NOT NULL,
+                serial TEXT NOT NULL DEFAULT '',
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                shared INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT DEFAULT (datetime('now')),
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_faq_items_product ON faq_items(product_id, sort_order, id);
             """
         )
 
@@ -607,3 +622,148 @@ def list_agent_pushes(session_id: str, after_id: int = 0) -> list:
             (session_id, after_id),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------------- 题库问答（管理员后台可维护） ----------------
+
+
+def count_faq_items(product_id: str) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM faq_items WHERE product_id = ?", (product_id,)
+        ).fetchone()
+        return int(row["c"])
+
+
+def list_faq_items(product_id: str, q: Optional[str] = None) -> list:
+    with get_conn() as conn:
+        if q:
+            like = f"%{q.strip()}%"
+            rows = conn.execute(
+                """
+                SELECT id, product_id, serial, question, answer, shared, sort_order, updated_at
+                FROM faq_items
+                WHERE product_id = ? AND (question LIKE ? OR answer LIKE ? OR serial LIKE ?)
+                ORDER BY sort_order ASC, id ASC
+                """,
+                (product_id, like, like, like),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, product_id, serial, question, answer, shared, sort_order, updated_at
+                FROM faq_items
+                WHERE product_id = ?
+                ORDER BY sort_order ASC, id ASC
+                """,
+                (product_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_faq_item(item_id: int) -> Optional[dict]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT id, product_id, serial, question, answer, shared, sort_order, updated_at
+            FROM faq_items WHERE id = ?
+            """,
+            (item_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def next_faq_sort_order(product_id: str) -> int:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) AS m FROM faq_items WHERE product_id = ?",
+            (product_id,),
+        ).fetchone()
+        return int(row["m"]) + 1
+
+
+def bulk_insert_faq_items(product_id: str, items: list) -> int:
+    """一次性导入一批问答。items 元素为 dict：serial/question/answer/shared/sort_order。"""
+    if not items:
+        return 0
+    with get_conn() as conn:
+        conn.executemany(
+            """
+            INSERT INTO faq_items (product_id, serial, question, answer, shared, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    product_id,
+                    str(it.get("serial") or ""),
+                    str(it["question"]).strip(),
+                    str(it["answer"]).strip(),
+                    1 if it.get("shared") else 0,
+                    int(it.get("sort_order") or 0),
+                )
+                for it in items
+                if str(it.get("question") or "").strip() and str(it.get("answer") or "").strip()
+            ],
+        )
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM faq_items WHERE product_id = ?", (product_id,)
+        ).fetchone()
+        return int(row["c"])
+
+
+def create_faq_item(
+    product_id: str,
+    question: str,
+    answer: str,
+    serial: str = "",
+    shared: bool = False,
+    sort_order: Optional[int] = None,
+) -> int:
+    question = question.strip()
+    answer = answer.strip()
+    serial = (serial or "").strip()
+    if sort_order is None:
+        sort_order = next_faq_sort_order(product_id)
+    with get_conn() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO faq_items (product_id, serial, question, answer, shared, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (product_id, serial, question, answer, 1 if shared else 0, int(sort_order)),
+        )
+        return cursor.lastrowid
+
+
+def update_faq_item(
+    item_id: int,
+    question: str,
+    answer: str,
+    serial: str = "",
+    shared: bool = False,
+    sort_order: Optional[int] = None,
+) -> bool:
+    existing = get_faq_item(item_id)
+    if existing is None:
+        return False
+    question = question.strip()
+    answer = answer.strip()
+    serial = (serial or "").strip()
+    order = int(sort_order) if sort_order is not None else int(existing["sort_order"])
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE faq_items
+            SET serial = ?, question = ?, answer = ?, shared = ?, sort_order = ?,
+                updated_at = datetime('now')
+            WHERE id = ?
+            """,
+            (serial, question, answer, 1 if shared else 0, order, item_id),
+        )
+    return True
+
+
+def delete_faq_item(item_id: int) -> bool:
+    with get_conn() as conn:
+        cursor = conn.execute("DELETE FROM faq_items WHERE id = ?", (item_id,))
+        return cursor.rowcount > 0

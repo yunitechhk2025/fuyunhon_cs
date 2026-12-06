@@ -175,6 +175,23 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 
+class FaqItemRequest(BaseModel):
+    product_id: str
+    question: str
+    answer: str
+    serial: Optional[str] = ""
+    shared: bool = False
+    sort_order: Optional[int] = None
+
+
+class FaqItemUpdateRequest(BaseModel):
+    question: str
+    answer: str
+    serial: Optional[str] = ""
+    shared: bool = False
+    sort_order: Optional[int] = None
+
+
 app = FastAPI(title="Excel FAQ AI 客服机器人")
 app.add_middleware(
     CORSMiddleware,
@@ -190,67 +207,119 @@ STATIC_DIR = BASE_DIR / "static"
 bots: dict = {}
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    database.init_db()
+def _excel_path_for_product(product_id: str, excel_name: str) -> Path:
+    default_path = BASE_DIR / excel_name
+    if product_id == DEFAULT_PRODUCT and os.getenv("FAQ_EXCEL_PATH"):
+        return Path(os.getenv("FAQ_EXCEL_PATH"))
+    return default_path
 
+
+def _faq_rows_to_items(rows: list):
+    """把数据库题库行转成 ExcelFaqRagBot 能吃的 FaqItem。"""
+    from excel_rag_chatbot import FaqItem
+
+    items = []
+    for row in rows:
+        serial = str(row.get("serial") or "")
+        question = str(row.get("question") or "").strip()
+        answer = str(row.get("answer") or "").strip()
+        if not question or not answer:
+            continue
+        shared = bool(row.get("shared")) or ExcelFaqRagBot._is_shared_question(serial, question)
+        items.append(
+            FaqItem(
+                sheet=str(row.get("product_id") or "db"),
+                row_index=int(row.get("id") or 0),
+                serial=serial,
+                question=question,
+                answer=answer,
+                shared=shared,
+            )
+        )
+    return items
+
+
+def _seed_faq_from_excel(product_id: str, excel_path: Path, label: str) -> None:
+    """某产品数据库题库为空时，从 Excel 导入一次，之后以后台维护为准。"""
+    if database.count_faq_items(product_id) > 0:
+        return
+    if not excel_path.exists():
+        print(f"[warn] 产品「{label}」题库 Excel 不存在，无法种子导入: {excel_path}", file=sys.stderr)
+        return
+    try:
+        parsed = ExcelFaqRagBot(excel_path=str(excel_path)).parse_items()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] 产品「{label}」题库 Excel 解析失败，已跳过导入: {exc}", file=sys.stderr)
+        return
+    payload = [
+        {
+            "serial": it.serial,
+            "question": it.question,
+            "answer": it.answer,
+            "shared": bool(it.shared),
+            "sort_order": idx + 1,
+        }
+        for idx, it in enumerate(parsed)
+    ]
+    count = database.bulk_insert_faq_items(product_id, payload)
+    print(f"[init] 已从 Excel 导入产品「{label}」题库 {count} 条到数据库")
+
+
+def rebuild_bots() -> None:
+    """按数据库题库重建内存检索索引。管理员增删改查后调用，立即生效。"""
     top_k = int(os.getenv("FAQ_TOP_K", "8"))
     min_score = float(os.getenv("FAQ_MIN_SCORE", "0.1"))
+    new_bots: dict = {}
 
     for product_id, meta in PRODUCTS.items():
+        label = meta["label"]
         excel_name = meta.get("excel")
         doc_name = meta.get("doc")
+        faq_excel_name = meta.get("faq_excel") or excel_name
+
+        # 首次启动：Excel 种子进库（每个产品只在库空时导入一次）
+        if faq_excel_name:
+            _seed_faq_from_excel(product_id, _excel_path_for_product(product_id, faq_excel_name), label)
+
+        faq_items = _faq_rows_to_items(database.list_faq_items(product_id))
 
         if excel_name:
-            default_path = str(BASE_DIR / excel_name)
-            # 兼容旧的 FAQ_EXCEL_PATH 环境变量，仅对默认产品（杜鹃花酸乳霜）生效
-            excel_path = os.getenv("FAQ_EXCEL_PATH", default_path) if product_id == DEFAULT_PRODUCT else default_path
-            if not Path(excel_path).exists():
-                print(f"[warn] 产品「{meta['label']}」配置的题库文件不存在，跳过: {excel_path}", file=sys.stderr)
+            if not faq_items:
+                print(f"[warn] 产品「{label}」数据库题库为空，跳过 Excel 检索器", file=sys.stderr)
                 continue
-            excel_bot = ExcelFaqRagBot(excel_path=excel_path, top_k=top_k, min_score=min_score)
-            excel_bot.build_index()
-            bots[product_id] = excel_bot
+            new_bots[product_id] = ExcelFaqRagBot.from_items(faq_items, top_k=top_k, min_score=min_score)
         elif doc_name:
-            doc_path = str(BASE_DIR / doc_name)
-            if not Path(doc_path).exists():
-                print(f"[warn] 产品「{meta['label']}」配置的说明文档不存在，跳过: {doc_path}", file=sys.stderr)
+            doc_path = BASE_DIR / doc_name
+            if not doc_path.exists():
+                print(f"[warn] 产品「{label}」配置的说明文档不存在，跳过: {doc_path}", file=sys.stderr)
                 continue
-
-            # 可选的常见问答题库：只解析出问答条目，作为额外的参考资料并入文档检索范围，
-            # 不单独建索引（避免重复计算一份用不到的向量）。题库缺失只是资料变少，
-            # 不影响产品说明文档本身的正常问答，所以只告警、不中断启动。
-            faq_items = None
-            faq_excel_name = meta.get("faq_excel")
-            if faq_excel_name:
-                faq_excel_path = BASE_DIR / faq_excel_name
-                if faq_excel_path.exists():
-                    try:
-                        faq_items = ExcelFaqRagBot(excel_path=str(faq_excel_path)).parse_items()
-                    except Exception as exc:  # noqa: BLE001
-                        print(f"[warn] 产品「{meta['label']}」的问答题库解析失败，已忽略: {exc}", file=sys.stderr)
-                else:
-                    print(
-                        f"[warn] 产品「{meta['label']}」配置的问答题库不存在，跳过: {faq_excel_path}",
-                        file=sys.stderr,
-                    )
-
             doc_top_k = int(os.getenv("DOC_TOP_K", "6"))
-            doc_bot = DocRagBot(doc_path=doc_path, top_k=doc_top_k, min_score=float(os.getenv("DOC_MIN_SCORE", "0.15")))
-            doc_bot.build_index(faq_items=faq_items)
-            bots[product_id] = doc_bot
+            doc_bot = DocRagBot(
+                doc_path=str(doc_path),
+                top_k=doc_top_k,
+                min_score=float(os.getenv("DOC_MIN_SCORE", "0.15")),
+            )
+            doc_bot.build_index(faq_items=faq_items or None)
+            new_bots[product_id] = doc_bot
 
-    # 品牌类问题（如"是澳洲品牌？"）会被标记为 shared=True，属于跨产品共用问题：
-    # 无论客户当前选的是哪款产品，都应该能命中——即便该产品自己还没有专属题库。
-    shared_items = [it for b in bots.values() for it in b.items if it.shared]
+    # 品牌类共用问题同步到所有产品
+    shared_items = [it for b in new_bots.values() for it in b.items if getattr(it, "shared", False)]
     if shared_items:
         for product_id in PRODUCTS:
-            existing_bot = bots.get(product_id)
+            existing_bot = new_bots.get(product_id)
             if existing_bot is not None:
                 existing_bot.load_extra_items(shared_items)
             else:
-                bots[product_id] = ExcelFaqRagBot.from_items(shared_items, top_k=top_k, min_score=min_score)
+                new_bots[product_id] = ExcelFaqRagBot.from_items(shared_items, top_k=top_k, min_score=min_score)
 
+    bots.clear()
+    bots.update(new_bots)
+
+
+@app.on_event("startup")
+async def startup() -> None:
+    database.init_db()
+    rebuild_bots()
     asyncio.create_task(_reminder_loop())
     asyncio.create_task(_daily_report_loop())
 
@@ -1260,6 +1329,77 @@ def create_agent_account(req: CreateAgentRequest, agent: dict = Depends(require_
     role = req.role if req.role in {"agent", "admin"} else "agent"
     agent_id = database.create_agent(req.username, req.password, req.display_name, role)
     return {"id": agent_id, "username": req.username, "displayName": req.display_name, "role": role}
+
+
+# ---------------- 管理员：题库问答 ----------------
+
+
+@app.get("/api/agent/faq")
+def list_faq(product_id: str, q: Optional[str] = None, agent: dict = Depends(require_admin)) -> dict:
+    if product_id not in PRODUCTS:
+        raise HTTPException(status_code=400, detail="未知产品")
+    items = database.list_faq_items(product_id, q=q)
+    return {
+        "product_id": product_id,
+        "label": PRODUCTS[product_id]["label"],
+        "count": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/agent/faq")
+def create_faq(req: FaqItemRequest, agent: dict = Depends(require_admin)) -> dict:
+    if req.product_id not in PRODUCTS:
+        raise HTTPException(status_code=400, detail="未知产品")
+    question = req.question.strip()
+    answer = req.answer.strip()
+    if not question or not answer:
+        raise HTTPException(status_code=400, detail="问题和答案不能为空")
+    serial = (req.serial or "").strip()
+    shared = bool(req.shared) or ExcelFaqRagBot._is_shared_question(serial, question)
+    item_id = database.create_faq_item(
+        req.product_id,
+        question=question,
+        answer=answer,
+        serial=serial,
+        shared=shared,
+        sort_order=req.sort_order,
+    )
+    rebuild_bots()
+    return {"success": True, "item": database.get_faq_item(item_id)}
+
+
+@app.put("/api/agent/faq/{item_id}")
+def update_faq(item_id: int, req: FaqItemUpdateRequest, agent: dict = Depends(require_admin)) -> dict:
+    existing = database.get_faq_item(item_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="题库条目不存在")
+    question = req.question.strip()
+    answer = req.answer.strip()
+    if not question or not answer:
+        raise HTTPException(status_code=400, detail="问题和答案不能为空")
+    serial = (req.serial or "").strip()
+    shared = bool(req.shared) or ExcelFaqRagBot._is_shared_question(serial, question)
+    database.update_faq_item(
+        item_id,
+        question=question,
+        answer=answer,
+        serial=serial,
+        shared=shared,
+        sort_order=req.sort_order,
+    )
+    rebuild_bots()
+    return {"success": True, "item": database.get_faq_item(item_id)}
+
+
+@app.delete("/api/agent/faq/{item_id}")
+def delete_faq(item_id: int, agent: dict = Depends(require_admin)) -> dict:
+    existing = database.get_faq_item(item_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="题库条目不存在")
+    database.delete_faq_item(item_id)
+    rebuild_bots()
+    return {"success": True, "id": item_id}
 
 
 @app.websocket("/ws/agent")
