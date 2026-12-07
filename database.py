@@ -134,6 +134,8 @@ def init_db() -> None:
         # 客服在工作台底部回复栏里、没有待回复问题时主动发给客户的消息（kind='agent_push'），
         # 记下是哪位客服发的，工作台里展示用。
         _add_column_if_missing(conn, "chat_messages", "sender_name", "TEXT")
+        # 客户发来的图片文件名（保存在 data/uploads/ 下）；有图时一律转人工，工作台据此展示原图。
+        _add_column_if_missing(conn, "conversations", "customer_image", "TEXT")
 
         row = conn.execute("SELECT value FROM settings WHERE key = 'global_mode'").fetchone()
         if row is None:
@@ -227,11 +229,15 @@ def create_conversation(
     mode_used: str,
     client_ip: Optional[str] = None,
     product: Optional[str] = None,
+    customer_image: Optional[str] = None,
 ) -> int:
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO conversations (session_id, question, mode_used, client_ip, product) VALUES (?, ?, ?, ?, ?)",
-            (session_id, question, mode_used, client_ip, product),
+            """
+            INSERT INTO conversations (session_id, question, mode_used, client_ip, product, customer_image)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (session_id, question, mode_used, client_ip, product, customer_image),
         )
         return cur.lastrowid
 

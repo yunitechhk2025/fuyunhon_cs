@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -74,6 +74,8 @@ class AskResponse(BaseModel):
     # 仅在 status='pending' 时可能为 True：客户直接说了"转人工"之类明确要求转接真人，
     # 客户端应立刻出示客服微信二维码，不再要求客户在网页里补充问题。
     need_transfer_details: bool = False
+    # 客户发图转人工时返回永久可访问的图片地址，方便前端落库后刷新仍能重放。
+    image_url: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
@@ -829,6 +831,14 @@ async def test_smtp_settings(req: SmtpTestRequest, agent: dict = Depends(require
 
 WECHAT_QR_MAX_BYTES = 2 * 1024 * 1024
 _WECHAT_QR_FILE = database.DATA_DIR / "wechat-qr.bin"
+CUSTOMER_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+CUSTOMER_UPLOAD_DIR = database.DATA_DIR / "uploads"
+CUSTOMER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+_IMAGE_EXT_BY_MEDIA = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+}
 
 
 def _sniff_image_type(data: bytes) -> Optional[str]:
@@ -949,6 +959,91 @@ def set_daily_report_settings(
 
 
 # ---------------- 客户端提问 ----------------
+
+
+def _customer_image_url(filename: Optional[str]) -> Optional[str]:
+    if not filename:
+        return None
+    name = Path(filename).name
+    if name != filename or "/" in filename or "\\" in filename:
+        return None
+    return f"/api/customer-images/{name}"
+
+
+def _save_customer_image(data: bytes, media: str) -> str:
+    ext = _IMAGE_EXT_BY_MEDIA.get(media, ".bin")
+    filename = f"{uuid.uuid4().hex}{ext}"
+    path = CUSTOMER_UPLOAD_DIR / filename
+    path.write_bytes(data)
+    return filename
+
+
+@app.get("/api/customer-images/{filename}")
+def get_customer_image(filename: str) -> FileResponse:
+    name = Path(filename).name
+    if name != filename:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    path = CUSTOMER_UPLOAD_DIR / name
+    if not path.exists() or not path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    media = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+    }.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=media, headers={"Cache-Control": "private, max-age=86400"})
+
+
+@app.post("/api/ask-image", response_model=AskResponse)
+async def ask_image(
+    request: Request,
+    file: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    product: Optional[str] = Form(None),
+    caption: Optional[str] = Form(None),
+) -> AskResponse:
+    """客户发图片：AI 看不了图，一律转人工，客户端出示微信二维码。"""
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="请选择一张图片")
+    if len(data) > CUSTOMER_IMAGE_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="图片不能超过 2MB")
+    media = _sniff_image_type(data)
+    if media is None:
+        raise HTTPException(status_code=400, detail="仅支持 PNG / JPG / WEBP 图片")
+
+    filename = _save_customer_image(data, media)
+    sid = (session_id or "").strip() or str(uuid.uuid4())
+    product_id = _normalize_product(product)
+    mode = database.get_setting("global_mode", "auto")
+    note = (caption or "").strip()
+    question = note if note else "[客户发送了图片]"
+    if note and not note.startswith("[客户发送了图片]"):
+        question = f"[客户发送了图片] {note}"
+
+    conversation_id = database.create_conversation(
+        sid,
+        question,
+        mode,
+        _client_ip(request),
+        product_id,
+        customer_image=filename,
+    )
+    database.set_retrieval_info(conversation_id, False, None, None, 0.0)
+    database.set_is_explicit_transfer(conversation_id, True)
+    conversation = database.get_conversation(conversation_id)
+    await manager.broadcast({"type": "new_question", "conversation": dict(conversation)})
+    return AskResponse(
+        conversation_id=conversation_id,
+        status="pending",
+        answer=None,
+        mode=mode,
+        matched=False,
+        need_transfer_details=True,
+        image_url=_customer_image_url(filename),
+    )
+
 
 @app.post("/api/ask", response_model=AskResponse)
 async def ask(req: AskRequest, request: Request) -> AskResponse:
@@ -1090,6 +1185,7 @@ def list_customer_session_history(session_id: str) -> dict:
                 # 明明已经等过、已经看到过"人工客服正忙"提示，刷新一次就"倒退"回"AI 思考中"，
                 # 还要重新等满 10 秒才能看到本该早就出现的提示。
                 "created_at": item["created_at"],
+                "image_url": _customer_image_url(item["customer_image"]),
             }
             for item in items
         ]
@@ -1105,7 +1201,11 @@ def create_chat_message(req: ChatMessageCreateRequest) -> dict:
     跟刷新前看到的完全一致。session_id 是客户浏览器里的私有令牌，安全模型与
     /api/conversations/by-session 一致。"""
     role = req.role if req.role in ("user", "bot") else "bot"
-    kind = req.kind if req.kind in ("text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr") else "text"
+    kind = (
+        req.kind
+        if req.kind in ("text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr", "image")
+        else "text"
+    )
     message_id = database.add_chat_message(
         session_id=req.session_id,
         role=role,
@@ -1121,7 +1221,11 @@ def create_chat_message(req: ChatMessageCreateRequest) -> dict:
 def update_chat_message(message_id: int, req: ChatMessageUpdateRequest) -> dict:
     """更新一条已落库的消息气泡（内容/类型/所属对话）。等待类气泡"先占位、后原地更新"：
     "AI 正在思考…"最终会被答案原地替换，DOM 里同一个气泡对应明细表里同一行。"""
-    kind = req.kind if req.kind in (None, "text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr") else None
+    kind = (
+        req.kind
+        if req.kind in (None, "text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr", "image")
+        else None
+    )
     database.update_chat_message(
         message_id=message_id,
         session_id=req.session_id,
@@ -1275,8 +1379,13 @@ def agent_sessions(agent: dict = Depends(get_current_agent)) -> dict:
 def agent_session_messages(session_id: str, agent: dict = Depends(get_current_agent)) -> dict:
     """某个用户会话下的全部提问/回复，按时间顺序返回，用于渲染连续对话。
     pushes 是客服主动发给客户、不挂在任何提问下面的消息，工作台按时间插在对话里展示。"""
+    items = []
+    for row in database.list_session_messages(session_id):
+        item = dict(row)
+        item["image_url"] = _customer_image_url(item.get("customer_image"))
+        items.append(item)
     return {
-        "items": database.list_session_messages(session_id),
+        "items": items,
         "pushes": database.list_agent_pushes(session_id),
     }
 
