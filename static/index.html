@@ -163,8 +163,9 @@
 
       .composer {
         display: flex;
-        gap: 12px;
+        gap: 10px;
         padding: 16px 16px 0;
+        align-items: flex-end;
       }
 
       .composer-hint {
@@ -173,6 +174,25 @@
         font-size: 12px;
         color: #9aa3b5;
         line-height: 1.4;
+      }
+
+      .attach-btn {
+        width: 48px;
+        height: 48px;
+        flex: 0 0 48px;
+        border: 1px solid #d7dfec;
+        border-radius: 14px;
+        background: #f7fafc;
+        color: #445;
+        font-size: 22px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 0;
+      }
+
+      .attach-btn:hover {
+        border-color: #009c84;
+        color: #009c84;
       }
 
       textarea {
@@ -199,6 +219,15 @@
         color: #ffffff;
         font-size: 15px;
         cursor: pointer;
+      }
+
+      .message-image {
+        display: block;
+        max-width: min(240px, 70vw);
+        max-height: 280px;
+        border-radius: 12px;
+        object-fit: contain;
+        background: #f4f6fb;
       }
 
       button:disabled {
@@ -354,10 +383,12 @@
 
         <div class="composer-wrap">
           <form id="form" class="composer">
-            <textarea id="input" placeholder="例如：孕妇能用吗？" rows="1"></textarea>
+            <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+            <button id="attach-btn" class="attach-btn" type="button" title="发送图片（将转接人工客服）" aria-label="发送图片">＋</button>
+            <textarea id="input" placeholder="例如：孕妇能用吗？也可发送图片转人工" rows="1"></textarea>
             <button id="send" type="submit">发送</button>
           </form>
-          <p class="composer-hint">如对AI回答有疑问，可与人工客服确认</p>
+          <p class="composer-hint">发送图片会转接人工客服；如对AI回答有疑问，也可与人工客服确认</p>
         </div>
       </section>
     </main>
@@ -397,6 +428,8 @@
       const form = document.getElementById("form");
       const input = document.getElementById("input");
       const send = document.getElementById("send");
+      const attachBtn = document.getElementById("attach-btn");
+      const imageInput = document.getElementById("image-input");
       const messages = document.getElementById("messages");
       const pickerOverlay = document.getElementById("product-picker-overlay");
       const pickerOptions = document.getElementById("picker-options");
@@ -486,6 +519,30 @@
         messages.appendChild(el);
         messages.scrollTop = messages.scrollHeight;
         recordBubble(el, role, "text");
+        return el;
+      }
+
+      function addImageMessage(src, role, opts) {
+        opts = opts || {};
+        const el = document.createElement("div");
+        el.className = `message ${role}`;
+        const img = document.createElement("img");
+        img.className = "message-image";
+        img.alt = "客户图片";
+        img.src = src;
+        el.appendChild(img);
+        if (opts.caption) {
+          const caption = document.createElement("div");
+          caption.style.marginTop = "8px";
+          caption.textContent = opts.caption;
+          el.appendChild(caption);
+        }
+        messages.appendChild(el);
+        messages.scrollTop = messages.scrollHeight;
+        recordBubble(el, role, "image", {
+          content: src,
+          conversationId: opts.conversationId || null,
+        });
         return el;
       }
 
@@ -723,6 +780,12 @@
               return;
             }
 
+            if (row.kind === "image" && row.content) {
+              const el = addImageMessage(row.content, row.role === "user" ? "user" : "bot");
+              el._recordId = Promise.resolve(row.id);
+              return;
+            }
+
             // 微信二维码一律画成同一句提示。还没提交过的旧版留邮箱表单也改成二维码。
             const reviveQr =
               row.kind === "wechat_qr" ||
@@ -940,6 +1003,7 @@
         // "AI 正在分析"的静态文字。后端响应回来后会带上真正的对话 id 再更新一次。
         updateBubbleRecord(loading, { kind: "waiting" });
         send.disabled = true;
+        attachBtn.disabled = true;
 
         try {
           const data = await ask(text);
@@ -963,7 +1027,96 @@
           setFinalText(loading, `出错了：${err.message}`);
         } finally {
           send.disabled = false;
+          attachBtn.disabled = false;
           input.focus();
+        }
+      });
+
+      async function sendImage(file) {
+        if (!file) return;
+        if (!currentProduct) {
+          pickerOverlay.style.display = "flex";
+          return;
+        }
+        if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+          addMessage("仅支持发送 PNG / JPG / WEBP 图片", "bot");
+          return;
+        }
+        if (file.size > 2 * 1024 * 1024) {
+          addMessage("图片不能超过 2MB，请压缩后再发", "bot");
+          return;
+        }
+
+        const localUrl = URL.createObjectURL(file);
+        const userBubble = addImageMessage(localUrl, "user");
+        const caption = input.value.trim();
+        if (caption) {
+          input.value = "";
+          addMessage(caption, "user");
+        }
+        const loading = addMessage("", "bot");
+        setThinkingText(loading, "正在转接人工客服...");
+        updateBubbleRecord(loading, { kind: "waiting" });
+        send.disabled = true;
+        attachBtn.disabled = true;
+
+        try {
+          const body = new FormData();
+          body.append("file", file, file.name || "photo.jpg");
+          body.append("session_id", getSessionId());
+          body.append("product", currentProduct);
+          if (caption) body.append("caption", caption);
+
+          const res = await fetch("/api/ask-image", { method: "POST", body });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.detail || "图片发送失败");
+          }
+
+          // 落库时改成服务端可刷新恢复的永久地址；本地 blob URL 刷新后就失效了。
+          if (data.image_url) {
+            const imgEl = userBubble.querySelector("img");
+            if (imgEl) imgEl.src = data.image_url;
+            updateBubbleRecord(userBubble, {
+              content: data.image_url,
+              kind: "image",
+              conversation_id: data.conversation_id,
+            });
+          }
+
+          presentWechatQr(loading, data.conversation_id);
+          pollAnswer(data.conversation_id, loading, false, data.mode, {
+            skipWechat: true,
+            followUpEl: loading,
+          }).catch(() => {});
+        } catch (err) {
+          setFinalText(loading, `出错了：${err.message}`);
+        } finally {
+          send.disabled = false;
+          attachBtn.disabled = false;
+          imageInput.value = "";
+          input.focus();
+        }
+      }
+
+      attachBtn.addEventListener("click", () => imageInput.click());
+      imageInput.addEventListener("change", () => {
+        const file = imageInput.files && imageInput.files[0];
+        if (file) sendImage(file);
+      });
+
+      input.addEventListener("paste", (event) => {
+        const items = event.clipboardData && event.clipboardData.items;
+        if (!items) return;
+        for (const item of items) {
+          if (item.type && item.type.startsWith("image/")) {
+            const file = item.getAsFile();
+            if (file) {
+              event.preventDefault();
+              sendImage(file);
+            }
+            break;
+          }
         }
       });
 

@@ -1958,7 +1958,7 @@
                     <span class="conv-id">${escapeHtml(visitorLabel(session))}</span>
                     <span class="conv-time">${formatBeijingTime(session.last_activity)}</span>
                   </div>
-                  <div class="conv-question">${escapeHtml(session.last_question || "")}</div>
+                  <div class="conv-question">${escapeHtml((session.last_question || "").replace(/^\[客户发送了图片\]\s*/, "🖼 "))}</div>
                   <div class="conv-badges"><span class="badge neutral">共${session.message_count}条</span>${sessionStatusBadge(session)}</div>
                 </div>
               </div>`;
@@ -2062,11 +2062,14 @@
           badgesHtml
         );
 
+        const customerImage = item.image_url
+          ? `<div style="margin-top:8px;"><img src="${escapeHtml(item.image_url)}" alt="客户图片" style="display:block;max-width:min(260px,60vw);max-height:320px;border-radius:10px;object-fit:contain;background:#f4f6fb;" /></div>`
+          : "";
         let html = `
           <div class="bubble-block" data-msg-id="${item.id}">
             <div class="bubble-row customer">
               <div class="bubble-avatar customer" title="客户">🧑</div>
-              <div class="bubble customer">${escapeHtml(item.question)}</div>
+              <div class="bubble customer">${escapeHtml(item.question)}${customerImage}</div>
             </div>
             ${intentHtml || `<div class="msg-badges">${badgesHtml}</div>`}
             <div class="msg-meta">
