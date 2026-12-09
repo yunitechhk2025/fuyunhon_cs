@@ -831,7 +831,6 @@ async def test_smtp_settings(req: SmtpTestRequest, agent: dict = Depends(require
 
 WECHAT_QR_MAX_BYTES = 2 * 1024 * 1024
 _WECHAT_QR_FILE = database.DATA_DIR / "wechat-qr.bin"
-CUSTOMER_IMAGE_MAX_BYTES = 2 * 1024 * 1024
 CUSTOMER_UPLOAD_DIR = database.DATA_DIR / "uploads"
 CUSTOMER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 _IMAGE_EXT_BY_MEDIA = {
@@ -1007,8 +1006,6 @@ async def ask_image(
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="请选择一张图片")
-    if len(data) > CUSTOMER_IMAGE_MAX_BYTES:
-        raise HTTPException(status_code=400, detail="图片不能超过 2MB")
     media = _sniff_image_type(data)
     if media is None:
         raise HTTPException(status_code=400, detail="仅支持 PNG / JPG / WEBP 图片")
