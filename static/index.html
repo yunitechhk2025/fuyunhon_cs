@@ -187,8 +187,8 @@
         border-radius: 14px;
         background: #f7fafc;
         color: #445;
-        font-size: 13px;
-        font-weight: 600;
+        font-size: 28px;
+        font-weight: 500;
         line-height: 1;
         cursor: pointer;
         padding: 0;
@@ -333,8 +333,8 @@
       }
 
       /* 手机窄屏适配：整体已是全屏聊天布局，这里只需收紧间距/字号。
-         输入区第一行：图片按钮 + 文本框；第二行：发送按钮全宽。
-         注意不要用泛化的 button{width:100%}，否则会把「图片」按钮也拉成整行，看起来像没了。 */
+         输入区第一行：「+」附件按钮 + 文本框；第二行：发送按钮全宽。
+         注意不要用泛化的 button{width:100%}，否则会把「+」按钮也拉成整行，看起来像没了。 */
       @media (max-width: 480px) {
         .header {
           padding: 14px 16px;
@@ -373,11 +373,11 @@
         }
 
         .attach-btn {
-          width: 52px;
-          min-width: 52px;
+          width: 48px;
+          min-width: 48px;
           height: 48px;
-          flex: 0 0 52px;
-          font-size: 14px;
+          flex: 0 0 48px;
+          font-size: 28px;
           order: 1;
         }
 
@@ -432,11 +432,11 @@
               accept="image/*,image/jpeg,image/png,image/webp"
               aria-label="选择要发送的图片"
             />
-            <label id="attach-btn" class="attach-btn" for="image-input" title="发送图片（将转接人工客服）">图片</label>
-            <textarea id="input" placeholder="例如：孕妇能用吗？也可点左侧发图片" rows="1"></textarea>
+            <label id="attach-btn" class="attach-btn" for="image-input" title="发送图片（将转接人工客服）" aria-label="发送图片">+</label>
+            <textarea id="input" placeholder="例如：孕妇能用吗？也可点左侧「+」发图片" rows="1"></textarea>
             <button id="send" type="submit">发送</button>
           </form>
-          <p class="composer-hint">点「图片」可从手机相册发送（会转接人工客服）；如对AI回答有疑问，也可与人工客服确认</p>
+          <p class="composer-hint">点「+」可从手机相册发送（会转接人工客服）；如对AI回答有疑问，也可与人工客服确认</p>
         </div>
       </section>
     </main>
