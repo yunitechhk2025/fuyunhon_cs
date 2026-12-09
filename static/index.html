@@ -1106,10 +1106,6 @@
           addMessage("仅支持发送 PNG / JPG / WEBP 图片（iPhone 请选“较大”或 JPG）", "bot");
           return;
         }
-        if (file.size > 2 * 1024 * 1024) {
-          addMessage("图片不能超过 2MB，请压缩后再发", "bot");
-          return;
-        }
 
         const localUrl = URL.createObjectURL(file);
         const userBubble = addImageMessage(localUrl, "user");

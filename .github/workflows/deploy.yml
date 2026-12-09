@@ -24,3 +24,13 @@ jobs:
             git pull origin main
             docker compose up -d --build
             docker compose ps
+            # 客户发原图可能超过旧的 10m 限制；幂等抬高 Nginx 上传上限后重载。
+            if [ -d /etc/nginx/sites-enabled ]; then
+              for conf in /etc/nginx/sites-enabled/* /etc/nginx/sites-available/*; do
+                [ -f "$conf" ] || continue
+                if grep -q 'client_max_body_size' "$conf"; then
+                  sed -i 's/client_max_body_size[[:space:]]*[0-9]\+[kKmMgG]\?;/client_max_body_size 50m;/' "$conf"
+                fi
+              done
+              nginx -t && systemctl reload nginx || true
+            fi

@@ -10,8 +10,8 @@ server {
     listen [::]:80;
     server_name __DOMAIN__;
 
-    # 给长文本提问留出余量
-    client_max_body_size 10m;
+    # 客户发原图转人工时可能较大，给足上传余量
+    client_max_body_size 50m;
 
     location / {
         proxy_pass http://127.0.0.1:__UPSTREAM_PORT__;
