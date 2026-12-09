@@ -176,23 +176,50 @@
         line-height: 1.4;
       }
 
+      /* 用 label 关联 file input：手机/微信内置浏览器里比 button.click() 更稳，才能弹出相册。 */
       .attach-btn {
+        box-sizing: border-box;
         width: 48px;
+        min-width: 48px;
         height: 48px;
         flex: 0 0 48px;
         border: 1px solid #d7dfec;
         border-radius: 14px;
         background: #f7fafc;
         color: #445;
-        font-size: 22px;
+        font-size: 13px;
+        font-weight: 600;
         line-height: 1;
         cursor: pointer;
         padding: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        user-select: none;
+        -webkit-user-select: none;
       }
 
       .attach-btn:hover {
         border-color: #009c84;
         color: #009c84;
+      }
+
+      .attach-btn.is-disabled {
+        opacity: 0.55;
+        pointer-events: none;
+        cursor: not-allowed;
+      }
+
+      .sr-only-file {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
       }
 
       textarea {
@@ -305,8 +332,9 @@
         background: #e3f5f1;
       }
 
-      /* 手机窄屏适配：整体已是全屏聊天布局，这里只需收紧间距/字号，
-         并把输入区改成"文本框在上、发送按钮独占一行"，避免小屏被挤变形。 */
+      /* 手机窄屏适配：整体已是全屏聊天布局，这里只需收紧间距/字号。
+         输入区第一行：图片按钮 + 文本框；第二行：发送按钮全宽。
+         注意不要用泛化的 button{width:100%}，否则会把「图片」按钮也拉成整行，看起来像没了。 */
       @media (max-width: 480px) {
         .header {
           padding: 14px 16px;
@@ -337,24 +365,38 @@
         .composer {
           flex-wrap: wrap;
           padding: 10px 12px 0;
+          align-items: center;
         }
 
         .composer-hint {
           padding: 6px 12px 12px;
         }
 
+        .attach-btn {
+          width: 52px;
+          min-width: 52px;
+          height: 48px;
+          flex: 0 0 52px;
+          font-size: 14px;
+          order: 1;
+        }
+
         textarea {
-          min-height: 42px;
+          min-height: 48px;
           /* 不能低于 16px：iOS Safari 对 font-size < 16px 的输入框，点击聚焦时会自动把整页
              放大（想让文字看起来更大），放大后页面右侧内容就会被挤出可视区域、显示不全，
              而且这个放大状态往往不会自动还原——这正是"点击输入框/发送后页面显示不全"的成因。 */
           font-size: 16px;
-          flex-basis: 100%;
+          flex: 1 1 auto;
+          min-width: 0;
+          order: 2;
         }
 
-        button {
+        #send {
           width: 100%;
-          padding: 10px 0;
+          padding: 12px 0;
+          order: 3;
+          flex: 1 0 100%;
         }
 
         .picker-card {
@@ -383,12 +425,18 @@
 
         <div class="composer-wrap">
           <form id="form" class="composer">
-            <input id="image-input" type="file" accept="image/png,image/jpeg,image/webp" hidden />
-            <button id="attach-btn" class="attach-btn" type="button" title="发送图片（将转接人工客服）" aria-label="发送图片">＋</button>
-            <textarea id="input" placeholder="例如：孕妇能用吗？也可发送图片转人工" rows="1"></textarea>
+            <input
+              id="image-input"
+              class="sr-only-file"
+              type="file"
+              accept="image/*,image/jpeg,image/png,image/webp"
+              aria-label="选择要发送的图片"
+            />
+            <label id="attach-btn" class="attach-btn" for="image-input" title="发送图片（将转接人工客服）">图片</label>
+            <textarea id="input" placeholder="例如：孕妇能用吗？也可点左侧发图片" rows="1"></textarea>
             <button id="send" type="submit">发送</button>
           </form>
-          <p class="composer-hint">发送图片会转接人工客服；如对AI回答有疑问，也可与人工客服确认</p>
+          <p class="composer-hint">点「图片」可从手机相册发送（会转接人工客服）；如对AI回答有疑问，也可与人工客服确认</p>
         </div>
       </section>
     </main>
@@ -1003,7 +1051,7 @@
         // "AI 正在分析"的静态文字。后端响应回来后会带上真正的对话 id 再更新一次。
         updateBubbleRecord(loading, { kind: "waiting" });
         send.disabled = true;
-        attachBtn.disabled = true;
+        setAttachEnabled(false);
 
         try {
           const data = await ask(text);
@@ -1027,10 +1075,26 @@
           setFinalText(loading, `出错了：${err.message}`);
         } finally {
           send.disabled = false;
-          attachBtn.disabled = false;
+          setAttachEnabled(true);
           input.focus();
         }
       });
+
+      function setAttachEnabled(enabled) {
+        if (!attachBtn) return;
+        attachBtn.classList.toggle("is-disabled", !enabled);
+        if (enabled) imageInput.removeAttribute("disabled");
+        else imageInput.setAttribute("disabled", "disabled");
+      }
+
+      function isSupportedImageFile(file) {
+        if (!file) return false;
+        const type = (file.type || "").toLowerCase();
+        if (/^image\/(png|jpe?g|webp)$/i.test(type)) return true;
+        // 部分安卓/微信机型选图后 file.type 为空，只靠扩展名兜底。
+        const name = (file.name || "").toLowerCase();
+        return /\.(png|jpe?g|webp)$/i.test(name);
+      }
 
       async function sendImage(file) {
         if (!file) return;
@@ -1038,8 +1102,8 @@
           pickerOverlay.style.display = "flex";
           return;
         }
-        if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
-          addMessage("仅支持发送 PNG / JPG / WEBP 图片", "bot");
+        if (!isSupportedImageFile(file)) {
+          addMessage("仅支持发送 PNG / JPG / WEBP 图片（iPhone 请选“较大”或 JPG）", "bot");
           return;
         }
         if (file.size > 2 * 1024 * 1024) {
@@ -1058,7 +1122,7 @@
         setThinkingText(loading, "正在转接人工客服...");
         updateBubbleRecord(loading, { kind: "waiting" });
         send.disabled = true;
-        attachBtn.disabled = true;
+        setAttachEnabled(false);
 
         try {
           const body = new FormData();
@@ -1093,13 +1157,14 @@
           setFinalText(loading, `出错了：${err.message}`);
         } finally {
           send.disabled = false;
-          attachBtn.disabled = false;
+          setAttachEnabled(true);
           imageInput.value = "";
           input.focus();
         }
       }
 
-      attachBtn.addEventListener("click", () => imageInput.click());
+      // label[for=image-input] 已能打开相册；这里只处理选中后的上传，不再手动 click()——
+      // 微信/iOS 里脚本触发的 input.click() 经常被拦截，表现为“点了没反应”。
       imageInput.addEventListener("change", () => {
         const file = imageInput.files && imageInput.files[0];
         if (file) sendImage(file);
