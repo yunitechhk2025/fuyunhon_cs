@@ -164,16 +164,8 @@
       .composer {
         display: flex;
         gap: 10px;
-        padding: 16px 16px 0;
+        padding: 16px;
         align-items: flex-end;
-      }
-
-      .composer-hint {
-        margin: 0;
-        padding: 8px 16px 14px;
-        font-size: 12px;
-        color: #9aa3b5;
-        line-height: 1.4;
       }
 
       /* 用 label 关联 file input：手机/微信内置浏览器里比 button.click() 更稳，才能弹出相册。 */
@@ -364,12 +356,8 @@
 
         .composer {
           flex-wrap: wrap;
-          padding: 10px 12px 0;
+          padding: 10px 12px 12px;
           align-items: center;
-        }
-
-        .composer-hint {
-          padding: 6px 12px 12px;
         }
 
         .attach-btn {
@@ -436,7 +424,6 @@
             <textarea id="input" placeholder="请输入问題。发送图片按左边，「+」按鈕" rows="1"></textarea>
             <button id="send" type="submit">发送</button>
           </form>
-          <p class="composer-hint">点「+」可从手机相册发送（会转接人工客服）；如对AI回答有疑问，也可与人工客服确认</p>
         </div>
       </section>
     </main>
