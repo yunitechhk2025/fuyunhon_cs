@@ -185,10 +185,17 @@
         cursor: pointer;
         padding: 0;
         display: inline-flex;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
         user-select: none;
         -webkit-user-select: none;
+      }
+
+      .attach-limit {
+        font-size: 10px;
+        line-height: 1;
+        white-space: nowrap;
       }
 
       .attach-btn:hover {
@@ -418,9 +425,12 @@
               class="sr-only-file"
               type="file"
               accept="image/*,image/jpeg,image/png,image/webp"
-              aria-label="选择要发送的图片"
+              aria-label="选择要发送的图片，最大 40 MB"
             />
-            <label id="attach-btn" class="attach-btn" for="image-input" title="发送图片（将转接人工客服）" aria-label="发送图片">+</label>
+            <label id="attach-btn" class="attach-btn" for="image-input" title="发送图片（最大 40 MB，将转接人工客服）" aria-label="发送图片，最大 40 MB">
+              <span aria-hidden="true">+</span>
+              <span class="attach-limit">40 MB</span>
+            </label>
             <textarea id="input" placeholder="请输入问題。发送图片按左边，「+」按鈕" rows="1"></textarea>
             <button id="send" type="submit">发送</button>
           </form>
@@ -475,7 +485,7 @@
       // 客户是内地用户，转人工时不再收集邮箱，直接出示客服微信二维码。
       // 页面加载时带一个时间戳，避免管理员刚换过图、浏览器还拿着旧缓存。
       const WECHAT_QR_URL = "/api/wechat-qr?v=" + Date.now();
-      const WECHAT_QR_TEXT = "请扫码添加人工客服微信";
+      const WECHAT_QR_TEXT = "已转接人工客服。您可以留在此聊天窗口等待回复，也可以扫描下方二维码添加客服微信。";
 
       // 用 sessionStorage（不是 localStorage）保存会话 id：sessionStorage 只在"当前标签页"存在，
       // 刷新页面（F5）不会清空，正好可以借它的这段生命周期恢复聊天记录；但客户把标签页叉掉/
@@ -484,7 +494,11 @@
       function getSessionId() {
         let id = sessionStorage.getItem(SESSION_KEY);
         if (!id) {
-          id = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+          id = crypto.randomUUID
+            ? crypto.randomUUID()
+            : Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+                byte.toString(16).padStart(2, "0")
+              ).join("");
           sessionStorage.setItem(SESSION_KEY, id);
         }
         return id;
@@ -557,23 +571,26 @@
         return el;
       }
 
-      function addImageMessage(src, role, opts) {
-        opts = opts || {};
-        const el = document.createElement("div");
-        el.className = `message ${role}`;
+      function fillMessageImage(el, src, role, caption) {
         const img = document.createElement("img");
         img.className = "message-image";
-        img.alt = "客户图片";
+        img.alt = role === "user" ? "客户图片" : "客服发送的图片";
         img.src = src;
-        el.appendChild(img);
-        if (opts.caption) {
-          const caption = document.createElement("div");
-          caption.style.marginTop = "8px";
-          caption.textContent = opts.caption;
-          el.appendChild(caption);
+        el.replaceChildren(img);
+        if (caption) {
+          const text = document.createElement("div");
+          text.style.marginTop = "8px";
+          text.textContent = caption;
+          el.appendChild(text);
         }
-        messages.appendChild(el);
         messages.scrollTop = messages.scrollHeight;
+      }
+
+      function addImageMessage(src, role, opts = {}) {
+        const el = document.createElement("div");
+        el.className = `message ${role}`;
+        messages.appendChild(el);
+        fillMessageImage(el, src, role, opts.caption);
         recordBubble(el, role, "image", {
           content: src,
           conversationId: opts.conversationId || null,
@@ -785,7 +802,11 @@
             busyShownByConv[row.conversation_id] = true;
           }
           const conv = convById[row.conversation_id];
-          if (conv && conv.status === "answered" && conv.answer && row.content === conv.answer) {
+          if (conv && conv.status === "answered" && row.role === "bot" && (
+            conv.answer_image_url
+              ? row.kind === "image" && row.content === conv.answer_image_url
+              : conv.answer && row.content === conv.answer
+          )) {
             answerShownByConv[row.conversation_id] = true;
           }
         });
@@ -800,7 +821,11 @@
         try {
           msgItems.forEach((row) => {
             // 客服主动发的消息已经在明细里了，记下最大 id，轮询只取这之后的新消息。
-            if (row.kind === "agent_push" && row.id > lastPushId) lastPushId = row.id;
+            if (row.kind === "agent_push") {
+              lastPushId = Math.max(lastPushId, row.id);
+              renderAgentPush(row)._recordId = Promise.resolve(row.id);
+              return;
+            }
             const conv = row.conversation_id ? convById[row.conversation_id] : null;
 
             // 旧版「请描述具体问题」表单不再恢复。后面如果已经有二维码就跳过这句；
@@ -816,7 +841,10 @@
             }
 
             if (row.kind === "image" && row.content) {
-              const el = addImageMessage(row.content, row.role === "user" ? "user" : "bot");
+              const isAnswerImage = row.role === "bot" && conv?.answer_image_url === row.content;
+              const el = addImageMessage(row.content, row.role === "user" ? "user" : "bot", {
+                caption: isAnswerImage ? conv.answer : "",
+              });
               el._recordId = Promise.resolve(row.id);
               return;
             }
@@ -842,7 +870,7 @@
             if (row.kind === "waiting") {
               if (!conv) return; // 占位气泡还没来得及关联到对话就刷新了（亚秒级窗口），丢弃
               const el = addMessage("", "bot");
-              if (conv.status === "answered" && (answerShownByConv[conv.id] || !conv.answer)) {
+              if (conv.status === "answered" && (answerShownByConv[conv.id] || (!conv.answer && !conv.answer_image_url))) {
                 setFinalText(el, row.content);
               } else {
                 setThinkingText(el, row.content);
@@ -877,7 +905,7 @@
         Object.keys(wechatElByConv).forEach((convId) => {
           if (waitingElByConv[convId]) return;
           const conv = convById[convId];
-          if (!conv || conv.status === "answered" || conv.matched) return;
+          if (!conv || answerShownByConv[conv.id]) return;
           pollAnswer(conv.id, wechatElByConv[convId], false, conv.mode_used, {
             skipWechat: true,
             followUpEl: wechatElByConv[convId],
@@ -889,7 +917,11 @@
       function restoreHistoryFromConversations(items) {
         try {
           (items || []).forEach((item) => {
-            addMessage(item.question, "user");
+            if (item.image_url) {
+              addImageMessage(item.image_url, "user", { caption: item.question, conversationId: item.id });
+            } else {
+              addMessage(item.question, "user");
+            }
             // 客户当时如果留了邮箱（无论是主动转人工时一并填写的，还是"人工客服正忙"提示下
             // 补填的），实时聊天里会单独显示一条「📧 邮箱」的气泡；刷新恢复历史记录时如果漏了
             // 这一步，客户会发现自己填过的邮箱"凭空消失了"，看起来像是没有被记录下来。
@@ -897,7 +929,11 @@
               addMessage(`📧 ${item.email}`, "user");
             }
             if (item.status === "answered") {
-              addMessage(item.answer || "", "bot");
+              if (item.answer_image_url) {
+                addImageMessage(item.answer_image_url, "bot", { caption: item.answer, conversationId: item.id });
+              } else {
+                addMessage(item.answer || "", "bot");
+              }
               return;
             }
             const bubble = addMessage("", "bot");
@@ -929,6 +965,12 @@
       initProducts();
       restoreHistory().then(startPushPolling);
 
+      function renderAgentPush(row) {
+        return row.image_url
+          ? addImageMessage(row.image_url, "bot", { caption: row.content })
+          : addMessage(row.content || "", "bot");
+      }
+
       function startPushPolling() {
         if (pushPollingStarted) return;
         pushPollingStarted = true;
@@ -948,7 +990,7 @@
                 lastPushId = row.id;
                 recordingEnabled = false;
                 try {
-                  addMessage(row.content || "", "bot");
+                  renderAgentPush(row);
                 } finally {
                   recordingEnabled = true;
                 }
@@ -1003,15 +1045,24 @@
         while (true) {
           await new Promise((resolve) => setTimeout(resolve, 3000));
           try {
-            const res = await fetch(`/api/conversations/${conversationId}`);
+            const res = await fetch(`/api/conversations/${conversationId}`, {
+              headers: { "X-Chat-Session": getSessionId() },
+            });
             const data = await res.json();
-            if (data.status === "answered" && data.answer) {
+            if (data.status === "answered" && (data.answer || data.answer_image_url)) {
               answered = true;
               clearTimeout(busyTimer);
               // 有二维码时，回复插在二维码后面。题库命中的等待气泡则直接换成答案。
               const targetEl = followUpEl ? addMessageAfter(followUpEl, "", "bot") : loadingEl;
-              setFinalText(targetEl, data.answer);
-              updateBubbleRecord(targetEl, { kind: "text", conversation_id: conversationId });
+              if (data.answer_image_url) {
+                fillMessageImage(targetEl, data.answer_image_url, "bot", data.answer);
+                updateBubbleRecord(targetEl, {
+                  content: data.answer_image_url, kind: "image", conversation_id: conversationId,
+                });
+              } else {
+                setFinalText(targetEl, data.answer);
+                updateBubbleRecord(targetEl, { kind: "text", conversation_id: conversationId });
+              }
               return;
             }
           } catch (err) {
@@ -1083,6 +1134,8 @@
         return /\.(png|jpe?g|webp)$/i.test(name);
       }
 
+      const CHAT_IMAGE_MAX_MB = 40;
+
       async function sendImage(file) {
         if (!file) return;
         if (!currentProduct) {
@@ -1091,6 +1144,11 @@
         }
         if (!isSupportedImageFile(file)) {
           addMessage("仅支持发送 PNG / JPG / WEBP 图片（iPhone 请选“较大”或 JPG）", "bot");
+          return;
+        }
+
+        if (file.size > CHAT_IMAGE_MAX_MB * 1024 * 1024) {
+          addMessage(`图片不能超过 ${CHAT_IMAGE_MAX_MB} MB`, "bot");
           return;
         }
 

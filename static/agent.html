@@ -698,6 +698,27 @@
         border-color: #009c84;
       }
 
+      .thread-image {
+        display: block;
+        max-width: min(260px, 60vw);
+        max-height: 320px;
+        border-radius: 10px;
+        object-fit: contain;
+      }
+
+      .compose-attachment {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 8px;
+      }
+
+      .compose-attachment [data-image-name] {
+        overflow-wrap: anywhere;
+        font-size: 13px;
+      }
+
       .compose-actions {
         display: flex;
         gap: 10px;
@@ -1390,6 +1411,9 @@
       // 就不会拆掉这个输入框；失焦后重绘时优先用草稿，避免正在打的字被刷掉。
       // 人机协同里预填的 AI 建议不算草稿：客服还没改过时，刷新仍显示最新建议。
       const composeDrafts = {};
+      const composeImages = new Map();
+      const CHAT_IMAGE_MAX_MB = 40;
+      const sendingReplies = new Set();
       // 当前底部栏对准的问题。仍在待回复列表里就保持不变；发出去或已不在列表里时，回到最早那条。
       let composeTargetId = null;
 
@@ -1453,10 +1477,9 @@
       }
 
       async function apiFetch(url, options = {}) {
-        const res = await fetch(url, {
-          ...options,
-          headers: { ...authHeaders(), ...(options.headers || {}) },
-        });
+        const headers = new Headers({ ...authHeaders(), ...(options.headers || {}) });
+        if (options.body instanceof FormData) headers.delete("Content-Type");
+        const res = await fetch(url, { ...options, headers });
         if (res.status === 401) {
           logout();
           throw new Error("登录已过期，请重新登录");
@@ -2062,14 +2085,11 @@
           badgesHtml
         );
 
-        const customerImage = item.image_url
-          ? `<div style="margin-top:8px;"><img src="${escapeHtml(item.image_url)}" alt="客户图片" style="display:block;max-width:min(260px,60vw);max-height:320px;border-radius:10px;object-fit:contain;background:#f4f6fb;" /></div>`
-          : "";
         let html = `
           <div class="bubble-block" data-msg-id="${item.id}">
             <div class="bubble-row customer">
               <div class="bubble-avatar customer" title="客户">🧑</div>
-              <div class="bubble customer">${escapeHtml(item.question)}${customerImage}</div>
+              <div class="bubble customer">${threadImage(item.image_url, "客户图片")}${escapeHtml(item.question)}</div>
             </div>
             ${intentHtml || `<div class="msg-badges">${badgesHtml}</div>`}
             <div class="msg-meta">
@@ -2081,7 +2101,7 @@
           const autoSent = !item.answered_by && item.answered_by_name;
           html += `
             <div class="bubble-row agent">
-              <div class="bubble agent">${escapeHtml(item.final_answer || "")}</div>
+              <div class="bubble agent">${threadImage(item.answer_image_url, "客服发送的图片")}${escapeHtml(item.final_answer || "")}</div>
               <div class="bubble-avatar agent" title="${autoSent ? escapeHtml(item.answered_by_name) : "客服"}">${autoSent ? "🤖" : "🎧"}</div>
             </div>`;
         } else if (item.ai_suggested_answer || (item.status === "pending" && item.mode_used === "collab" && item.auto_send_at)) {
@@ -2154,13 +2174,23 @@
 
       // 回复栏任何时候都在。有待回复的问题就回那条（默认最早一条）；没有的话，发出去的是
       // 客服主动给这个客户的一条消息，不改变任何提问的状态。
-      function composerHtml(targets, active) {
+      function composerAttachment() {
+        return `<div class="compose-attachment">
+          <input data-image-file type="file" accept="image/png,image/jpeg,image/webp" hidden />
+          <button class="btn btn-secondary" type="button" data-pick-image>添加图片（最大 ${CHAT_IMAGE_MAX_MB} MB）</button>
+          <span data-image-name aria-live="polite"></span>
+          <button class="btn btn-secondary" type="button" data-remove-image hidden>移除图片</button>
+        </div>`;
+      }
+
+      function composerHtml(active) {
         if (!active) {
           const key = pushDraftKey();
           const draft = Object.prototype.hasOwnProperty.call(composeDrafts, key) ? composeDrafts[key] : "";
           return `
             <div class="thread-composer">
               <textarea data-answer-input="${escapeHtml(key)}" placeholder="输入要发给客户的内容...">${escapeHtml(draft)}</textarea>
+              ${composerAttachment()}
               <div class="compose-actions">
                 <button class="btn btn-primary" type="button" data-action="push" data-id="${escapeHtml(key)}">发送</button>
               </div>
@@ -2174,6 +2204,7 @@
           <div class="thread-composer">
             ${hint}
             <textarea data-answer-input="${active.id}" placeholder="输入回复内容...">${escapeHtml(composerPrefill(active))}</textarea>
+            ${composerAttachment()}
             <div class="compose-actions">
               <button class="btn btn-primary" type="button" data-action="answer" data-id="${active.id}">发送回复</button>
             </div>
@@ -2181,11 +2212,16 @@
       }
 
       // 客服主动发的消息按时间插进对话里：排在「提问时间不晚于它」的最后一条提问后面。
+      function threadImage(url, alt) {
+        if (!url) return "";
+        return `<img class="thread-image" src="${escapeHtml(url)}" alt="${escapeHtml(alt)}" />`;
+      }
+
       function renderPushBlock(push) {
         return `
           <div class="bubble-block" data-push-id="${push.id}">
             <div class="bubble-row agent">
-              <div class="bubble agent">${escapeHtml(push.content || "")}</div>
+              <div class="bubble agent">${threadImage(push.image_url, "客服发送的图片")}${escapeHtml(push.content || "")}</div>
               <div class="bubble-avatar agent" title="${escapeHtml(push.sender_name || "客服")}">🎧</div>
             </div>
             <div class="msg-meta" style="text-align: right; margin-left: 0;">
@@ -2250,7 +2286,7 @@
           </div>`;
 
         const messagesHtml = renderThreadMessages();
-        const composer = composerHtml(targets, active);
+        const composer = composerHtml(active);
 
         if (!prevScrollEl || isSessionSwitch) {
           threadEl.innerHTML = `${header}<div class="thread-messages" id="thread-messages-scroll">${messagesHtml}</div><div id="thread-composer-slot">${composer}</div>`;
@@ -2311,47 +2347,89 @@
         if (!btn) return;
         const action = btn.getAttribute("data-action");
         const id = btn.getAttribute("data-id");
-        // 按下发送时不把焦点从输入框挪走，避免失焦重绘把按钮换成新节点、要点两次。
+        const sessionId = selectedSessionId;
+        const fileInput = slot.querySelector("[data-image-file]");
+        const pickImage = slot.querySelector("[data-pick-image]");
+        const removeImage = slot.querySelector("[data-remove-image]");
+        const imageName = slot.querySelector("[data-image-name]");
+
+        function refreshAttachment() {
+          const file = composeImages.get(id);
+          const sending = sendingReplies.has(id);
+          imageName.textContent = file ? file.name : "";
+          removeImage.hidden = !file;
+          pickImage.disabled = removeImage.disabled = btn.disabled = sending;
+        }
+
+        refreshAttachment();
+        pickImage.onclick = () => fileInput.click();
+        removeImage.onclick = () => {
+          composeImages.delete(id);
+          refreshAttachment();
+        };
+        fileInput.onchange = () => {
+          const file = fileInput.files[0];
+          fileInput.value = "";
+          if (!file) return;
+          if (!/^image\/(png|jpeg|webp)$/i.test(file.type) && !/\.(png|jpe?g|webp)$/i.test(file.name)) {
+            showToast("仅支持 PNG / JPG / WEBP 图片");
+            return;
+          }
+          if (file.size > CHAT_IMAGE_MAX_MB * 1024 * 1024) {
+            showToast(`图片不能超过 ${CHAT_IMAGE_MAX_MB} MB`);
+            return;
+          }
+          composeImages.set(id, file);
+          refreshAttachment();
+        };
+
+        // 保留输入框焦点，避免失焦重绘在点击生效前替换按钮。
         btn.addEventListener("mousedown", (event) => event.preventDefault());
         btn.addEventListener("click", async () => {
           cancelBlurRender();
-          const current = slot.querySelector("[data-answer-input]");
-          if (!current || current.getAttribute("data-answer-input") !== id) return;
-          const text = current.value.trim();
-          if (!text) {
-            showToast("请输入内容");
+          if (!textarea || sendingReplies.has(id)) return;
+          const text = textarea.value.trim();
+          const file = composeImages.get(id);
+          if (!text && !file) {
+            showToast("请输入内容或添加图片");
             return;
           }
-          const finish = async () => {
-            delete composeDrafts[id];
-            composeTargetId = null;
-            current.blur();
-            cancelBlurRender();
-            await refreshAll();
-          };
+          const pushUrl = `/api/agent/sessions/${encodeURIComponent(sessionId)}`;
+          const answerUrl = `/api/agent/answer/${id}`;
+          sendingReplies.add(id);
+          refreshAttachment();
           try {
-            if (action === "push") {
-              await apiFetch(`/api/agent/sessions/${encodeURIComponent(selectedSessionId)}/message`, {
-                method: "POST",
-                body: JSON.stringify({ content: text }),
-              });
-              showToast("已发送给客户");
+            let url;
+            let body;
+            if (file) {
+              url = action === "push" ? `${pushUrl}/image` : `${answerUrl}/image`;
+              body = new FormData();
+              body.append("file", file);
+              body.append("caption", text);
             } else {
-              await apiFetch(`/api/agent/answer/${id}`, {
-                method: "POST",
-                body: JSON.stringify({ answer: text }),
-              });
-              showToast("回复已发送");
+              url = action === "push" ? `${pushUrl}/message` : answerUrl;
+              body = JSON.stringify(action === "push" ? { content: text } : { answer: text });
             }
-            await finish();
+            await apiFetch(url, { method: "POST", body });
+            showToast(action === "push" ? "已发送给客户" : "回复已发送");
           } catch (err) {
             showToast(err.message);
-            if (String(err.message).includes("已被回复")) {
-              // 这条刚被别的客服/自动发送回掉了：把客服打的内容挪到会话草稿，刷新后仍在栏里，可直接当主动消息发出。
-              composeDrafts[pushDraftKey()] = text;
-              await finish();
-            }
+            if (!String(err.message).includes("已被回复")) return;
+            const pushKey = `session:${sessionId}`;
+            composeDrafts[pushKey] = text;
+            if (file) composeImages.set(pushKey, file);
+          } finally {
+            sendingReplies.delete(id);
+            refreshAttachment();
           }
+          delete composeDrafts[id];
+          composeImages.delete(id);
+          if (selectedSessionId === sessionId) {
+            composeTargetId = null;
+            textarea.blur();
+            cancelBlurRender();
+          }
+          await refreshAll();
         });
       }
 

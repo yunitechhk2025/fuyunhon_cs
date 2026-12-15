@@ -136,6 +136,8 @@ def init_db() -> None:
         _add_column_if_missing(conn, "chat_messages", "sender_name", "TEXT")
         # 客户发来的图片文件名（保存在 data/uploads/ 下）；有图时一律转人工，工作台据此展示原图。
         _add_column_if_missing(conn, "conversations", "customer_image", "TEXT")
+        _add_column_if_missing(conn, "conversations", "answer_image", "TEXT")
+        _add_column_if_missing(conn, "chat_messages", "agent_image", "TEXT")
 
         row = conn.execute("SELECT value FROM settings WHERE key = 'global_mode'").fetchone()
         if row is None:
@@ -274,24 +276,18 @@ def set_ai_suggestion(conversation_id: int, suggestion: str, score: float) -> No
         )
 
 
-def set_question(conversation_id: int, question: str) -> bool:
-    """客户主动说"转人工"之后补充具体问题时，用真实问题内容替换掉"转人工"这句占位提问，
-    方便客服在工作台直接看懂客户想咨询什么。同时清掉 awaiting_transfer_details 标记——
-    问题已经补充完整，客户端刷新页面时不应该再弹一次"请描述您的问题"的输入框。
-    返回 False 表示该对话不存在。"""
+def set_question(conversation_id: int, session_id: str, question: str) -> bool:
+    """仅允许所属会话为未结束的人工请求补充问题。"""
     with get_conn() as conn:
-        row = conn.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
-        if row is None:
-            return False
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE conversations
             SET question = ?, awaiting_transfer_details = 0, updated_at = datetime('now')
-            WHERE id = ?
+            WHERE id = ? AND session_id = ? AND status IN ('pending', 'claimed')
             """,
-            (question, conversation_id),
+            (question, conversation_id, session_id),
         )
-        return True
+        return cursor.rowcount == 1
 
 
 def set_awaiting_transfer_details(conversation_id: int, awaiting: bool) -> None:
@@ -314,17 +310,15 @@ def set_is_explicit_transfer(conversation_id: int, value: bool) -> None:
         )
 
 
-def set_customer_email(conversation_id: int, email: str) -> bool:
-    """记录客户在"人工客服正忙"提示下主动留下的邮箱。返回 False 表示该对话不存在。"""
+def set_customer_email(conversation_id: int, session_id: str, email: str) -> bool:
+    """记录所属会话的客户留下的邮箱。"""
     with get_conn() as conn:
-        row = conn.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
-        if row is None:
-            return False
-        conn.execute(
-            "UPDATE conversations SET customer_email = ?, updated_at = datetime('now') WHERE id = ?",
-            (email, conversation_id),
+        cursor = conn.execute(
+            "UPDATE conversations SET customer_email = ?, updated_at = datetime('now') "
+            "WHERE id = ? AND session_id = ?",
+            (email, conversation_id, session_id),
         )
-        return True
+        return cursor.rowcount == 1
 
 
 def set_auto_send_at(conversation_id: int, auto_send_at: Optional[str]) -> None:
@@ -336,18 +330,26 @@ def set_auto_send_at(conversation_id: int, auto_send_at: Optional[str]) -> None:
         )
 
 
-def mark_answered(conversation_id: int, final_answer: str, answered_by: Optional[int] = None,
-                   answered_by_name: Optional[str] = None) -> None:
+def mark_answered(
+    conversation_id: int,
+    final_answer: str,
+    answered_by: Optional[int] = None,
+    answered_by_name: Optional[str] = None,
+    *,
+    answer_image: Optional[str] = None,
+    expected_status: Optional[str] = None,
+) -> bool:
     with get_conn() as conn:
-        conn.execute(
+        cursor = conn.execute(
             """
             UPDATE conversations
             SET final_answer = ?, status = 'answered', answered_by = ?, answered_by_name = ?,
-                updated_at = datetime('now')
-            WHERE id = ?
+                answer_image = ?, auto_send_at = NULL, updated_at = datetime('now')
+            WHERE id = ? AND (? IS NULL OR status = ?) AND answer_image IS NULL
             """,
-            (final_answer, answered_by, answered_by_name, conversation_id),
+            (final_answer, answered_by, answered_by_name, answer_image, conversation_id, expected_status, expected_status),
         )
+        return cursor.rowcount == 1
 
 
 def get_conversation(conversation_id: int) -> Optional[sqlite3.Row]:
@@ -554,7 +556,7 @@ def update_chat_message(
     content: Optional[str] = None,
     kind: Optional[str] = None,
     conversation_id: Optional[int] = None,
-) -> None:
+) -> bool:
     """更新一条消息气泡的内容/类型/所属对话。客户端的等待气泡是"先占位、后更新"的
     （比如"AI 正在思考…"最终被答案原地替换），DOM 里同一个气泡对应这里同一行记录。
     带 session_id 条件是为了保证只能改到自己会话里的消息。"""
@@ -570,20 +572,22 @@ def update_chat_message(
         sets.append("conversation_id = ?")
         params.append(conversation_id)
     if not sets:
-        return
+        sets.append("id = id")
     params.extend([message_id, session_id])
     with get_conn() as conn:
-        conn.execute(
-            f"UPDATE chat_messages SET {', '.join(sets)} WHERE id = ? AND session_id = ?",
+        cursor = conn.execute(
+            f"UPDATE chat_messages SET {', '.join(sets)} "
+            "WHERE id = ? AND session_id = ? AND kind <> 'agent_push'",
             params,
         )
+        return cursor.rowcount == 1
 
 
 def list_chat_messages(session_id: str) -> list:
     """按显示顺序返回某个会话的全部消息气泡，供客户端刷新页面时逐条重放。"""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, conversation_id, role, kind, content FROM chat_messages "
+            "SELECT id, conversation_id, role, kind, content, agent_image FROM chat_messages "
             "WHERE session_id = ? ORDER BY sort_key ASC, id ASC",
             (session_id,),
         ).fetchall()
@@ -601,7 +605,9 @@ def session_exists(session_id: str) -> bool:
         return row is not None
 
 
-def add_agent_push(session_id: str, content: str, sender_name: str) -> int:
+def add_agent_push(
+    session_id: str, content: str, sender_name: str, agent_image: Optional[str] = None
+) -> int:
     """客服在没有待回复问题时主动发给客户的一条消息。直接写进 chat_messages（kind='agent_push'），
     客户端按会话轮询取走，刷新页面时跟其他气泡一起原样重放。"""
     with get_conn() as conn:
@@ -611,10 +617,10 @@ def add_agent_push(session_id: str, content: str, sender_name: str) -> int:
         ).fetchone()
         cursor = conn.execute(
             """
-            INSERT INTO chat_messages (session_id, conversation_id, role, kind, content, sort_key, sender_name)
-            VALUES (?, NULL, 'bot', 'agent_push', ?, ?, ?)
+            INSERT INTO chat_messages (session_id, conversation_id, role, kind, content, sort_key, sender_name, agent_image)
+            VALUES (?, NULL, 'bot', 'agent_push', ?, ?, ?, ?)
             """,
-            (session_id, content, max_row["k"] + 1, sender_name),
+            (session_id, content, max_row["k"] + 1, sender_name, agent_image),
         )
         return cursor.lastrowid
 
@@ -623,7 +629,7 @@ def list_agent_pushes(session_id: str, after_id: int = 0) -> list:
     """某个会话里客服主动发的消息，按时间顺序；after_id 用于客户端增量轮询。"""
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, content, sender_name, created_at FROM chat_messages "
+            "SELECT id, content, sender_name, created_at, agent_image FROM chat_messages "
             "WHERE session_id = ? AND kind = 'agent_push' AND id > ? ORDER BY id ASC",
             (session_id, after_id),
         ).fetchall()

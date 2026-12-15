@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import (
+    Depends, FastAPI, File, Form, Header, HTTPException, Request, Response,
+    UploadFile, WebSocket, WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -116,6 +119,7 @@ class NotifyEmailRequest(BaseModel):
 
 class LeaveEmailRequest(BaseModel):
     email: str
+    session_id: Optional[str] = None
 
 
 class TransferQuestionRequest(BaseModel):
@@ -123,6 +127,7 @@ class TransferQuestionRequest(BaseModel):
     # email 只为兼容还没刷新的旧页面：服务端直接忽略，不再保存、也不再发邮件。
     question: str
     email: Optional[str] = None
+    session_id: Optional[str] = None
 
 
 class IrrelevantFilterSettingsRequest(BaseModel):
@@ -541,11 +546,10 @@ async def _auto_send_after_timeout(conversation_id: int, ai_answer: str, timeout
     避免客户长时间等待；一旦客服已认领（状态不再是 pending），则尊重人工处理，不再自动发送。"""
     try:
         await asyncio.sleep(timeout)
-        conversation = database.get_conversation(conversation_id)
-        if conversation is None or conversation["status"] != "pending":
-            return
-        database.mark_answered(conversation_id, ai_answer, answered_by=None, answered_by_name=AUTO_SEND_AGENT_NAME)
-        await manager.broadcast({"type": "answered", "id": conversation_id})
+        if database.mark_answered(
+            conversation_id, ai_answer, answered_by_name=AUTO_SEND_AGENT_NAME, expected_status="pending"
+        ):
+            await manager.broadcast({"type": "answered", "id": conversation_id})
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] 协同模式自动发送失败: {exc}", file=sys.stderr)
 
@@ -830,6 +834,8 @@ async def test_smtp_settings(req: SmtpTestRequest, agent: dict = Depends(require
 # ---------------- 客服微信二维码（代替向客户收集邮箱） ----------------
 
 WECHAT_QR_MAX_BYTES = 2 * 1024 * 1024
+CHAT_IMAGE_MAX_MB = 40
+CHAT_IMAGE_MAX_BYTES = CHAT_IMAGE_MAX_MB * 1024 * 1024
 _WECHAT_QR_FILE = database.DATA_DIR / "wechat-qr.bin"
 CUSTOMER_UPLOAD_DIR = database.DATA_DIR / "uploads"
 CUSTOMER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -969,8 +975,19 @@ def _customer_image_url(filename: Optional[str]) -> Optional[str]:
     return f"/api/customer-images/{name}"
 
 
-def _save_customer_image(data: bytes, media: str) -> str:
-    ext = _IMAGE_EXT_BY_MEDIA.get(media, ".bin")
+async def _save_chat_image(file: UploadFile) -> str:
+    too_large = f"图片不能超过 {CHAT_IMAGE_MAX_MB} MB"
+    if file.size is not None and file.size > CHAT_IMAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=too_large)
+    data = await file.read(CHAT_IMAGE_MAX_BYTES + 1)
+    if len(data) > CHAT_IMAGE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail=too_large)
+    if not data:
+        raise HTTPException(status_code=400, detail="请选择一张图片")
+    media = _sniff_image_type(data)
+    if media is None:
+        raise HTTPException(status_code=400, detail="仅支持 PNG / JPG / WEBP 图片")
+    ext = _IMAGE_EXT_BY_MEDIA[media]
     filename = f"{uuid.uuid4().hex}{ext}"
     path = CUSTOMER_UPLOAD_DIR / filename
     path.write_bytes(data)
@@ -1003,14 +1020,7 @@ async def ask_image(
     caption: Optional[str] = Form(None),
 ) -> AskResponse:
     """客户发图片：AI 看不了图，一律转人工，客户端出示微信二维码。"""
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="请选择一张图片")
-    media = _sniff_image_type(data)
-    if media is None:
-        raise HTTPException(status_code=400, detail="仅支持 PNG / JPG / WEBP 图片")
-
-    filename = _save_customer_image(data, media)
+    filename = await _save_chat_image(file)
     sid = (session_id or "").strip() or str(uuid.uuid4())
     product_id = _normalize_product(product)
     mode = database.get_setting("global_mode", "auto")
@@ -1166,6 +1176,7 @@ def list_customer_session_history(session_id: str) -> dict:
                 "id": item["id"],
                 "question": item["question"],
                 "answer": item["final_answer"],
+                "answer_image_url": _customer_image_url(item["answer_image"]),
                 "status": item["status"],
                 "mode_used": item["mode_used"],
                 "matched": bool(item["matched"]),
@@ -1189,6 +1200,13 @@ def list_customer_session_history(session_id: str) -> dict:
     }
 
 
+def _require_customer_conversation(conversation_id: int, session_id: Optional[str]):
+    conversation = database.get_conversation(conversation_id) if session_id else None
+    if conversation is None or conversation["session_id"] != session_id:
+        raise HTTPException(status_code=404, detail="对话不存在", headers={"Cache-Control": "no-store"})
+    return conversation
+
+
 @app.post("/api/chat-messages")
 def create_chat_message(req: ChatMessageCreateRequest) -> dict:
     """客户端聊天记录逐条落库：客户端每显示一条消息气泡（客户的提问、AI/客服的回复、
@@ -1197,6 +1215,8 @@ def create_chat_message(req: ChatMessageCreateRequest) -> dict:
     第一次确认语等都会丢失或措辞对不上）；有了这份明细，刷新页面就是简单的逐条重放，
     跟刷新前看到的完全一致。session_id 是客户浏览器里的私有令牌，安全模型与
     /api/conversations/by-session 一致。"""
+    if req.conversation_id is not None:
+        _require_customer_conversation(req.conversation_id, req.session_id)
     role = req.role if req.role in ("user", "bot") else "bot"
     kind = (
         req.kind
@@ -1218,43 +1238,57 @@ def create_chat_message(req: ChatMessageCreateRequest) -> dict:
 def update_chat_message(message_id: int, req: ChatMessageUpdateRequest) -> dict:
     """更新一条已落库的消息气泡（内容/类型/所属对话）。等待类气泡"先占位、后原地更新"：
     "AI 正在思考…"最终会被答案原地替换，DOM 里同一个气泡对应明细表里同一行。"""
+    if req.conversation_id is not None:
+        _require_customer_conversation(req.conversation_id, req.session_id)
     kind = (
         req.kind
         if req.kind in (None, "text", "waiting", "transfer_form", "email_form", "busy_note", "wechat_qr", "image")
         else None
     )
-    database.update_chat_message(
+    updated = database.update_chat_message(
         message_id=message_id,
         session_id=req.session_id,
         content=(req.content or "")[:4000] if req.content is not None else None,
         kind=kind,
         conversation_id=req.conversation_id,
     )
+    if not updated:
+        raise HTTPException(status_code=404, detail="消息不存在")
     return {"success": True}
+
+
+def _with_push_image_urls(items: list) -> list:
+    for item in items:
+        item["image_url"] = _customer_image_url(item.pop("agent_image"))
+    return items
 
 
 @app.get("/api/chat-messages/by-session/{session_id}")
 def list_chat_messages_by_session(session_id: str) -> dict:
     """客户端刷新页面时拉取本会话的全部消息明细，按显示顺序逐条重放。"""
-    return {"items": database.list_chat_messages(session_id)}
+    return {"items": _with_push_image_urls(database.list_chat_messages(session_id))}
 
 
 @app.get("/api/chat-messages/by-session/{session_id}/pushes")
 def list_agent_pushes_by_session(session_id: str, after_id: int = 0) -> dict:
     """客户端每隔几秒拉一次：客服在工作台主动发来的消息（不挂在任何一条提问下面）。
     传 after_id 只取还没显示过的。"""
-    return {"items": database.list_agent_pushes(session_id, after_id)}
+    return {"items": _with_push_image_urls(database.list_agent_pushes(session_id, after_id))}
 
 
 @app.get("/api/conversations/{conversation_id}")
-def get_conversation_status(conversation_id: int) -> dict:
-    conversation = database.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="对话不存在")
+def get_conversation_status(
+    conversation_id: int,
+    response: Response,
+    session_id: Optional[str] = Header(default=None, alias="X-Chat-Session"),
+) -> dict:
+    conversation = _require_customer_conversation(conversation_id, session_id)
+    response.headers["Cache-Control"] = "no-store"
     return {
         "id": conversation["id"],
         "status": conversation["status"],
         "answer": conversation["final_answer"],
+        "answer_image_url": _customer_image_url(conversation["answer_image"]),
     }
 
 
@@ -1262,15 +1296,12 @@ def get_conversation_status(conversation_id: int) -> dict:
 async def leave_customer_email(conversation_id: int, req: LeaveEmailRequest) -> dict:
     """客户在"人工客服正忙"提示下主动留下邮箱：仅在客户填写并提交时才会调用此接口，
     客户不填邮箱则完全不会触发这条邮件通知，与其他转人工场景各自独立。"""
+    conversation = _require_customer_conversation(conversation_id, req.session_id)
     email = req.email.strip()
     if not _is_valid_email(email):
         raise HTTPException(status_code=400, detail="请输入有效的邮箱地址")
 
-    conversation = database.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="对话不存在")
-
-    saved = database.set_customer_email(conversation_id, email)
+    saved = database.set_customer_email(conversation_id, conversation["session_id"], email)
     if not saved:
         raise HTTPException(status_code=404, detail="对话不存在")
 
@@ -1294,17 +1325,14 @@ async def leave_customer_email(conversation_id: int, req: LeaveEmailRequest) -> 
 async def submit_transfer_question(conversation_id: int, req: TransferQuestionRequest) -> dict:
     """客户主动说"转人工"之后，补充说明具体想咨询的问题（必填，替换掉"转人工"这句占位提问）。
     不再接收邮箱：客户联系客服改走客户端直接展示的微信二维码。"""
+    conversation = _require_customer_conversation(conversation_id, req.session_id)
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="请输入您想咨询的问题")
 
-    conversation = database.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="对话不存在")
-
-    updated = database.set_question(conversation_id, question)
+    updated = database.set_question(conversation_id, conversation["session_id"], question)
     if not updated:
-        raise HTTPException(status_code=404, detail="对话不存在")
+        raise HTTPException(status_code=409, detail="该问题已结束或不再可更新")
 
     # 客户明确说"转人工"之后补充的这个具体问题，同样要过一遍"无关闲聊/低俗/违法/涉政等不当
     # 内容"判断——否则客户可以直接靠说一句"转人工"绕开题库检索这道判断，把无关或不当内容
@@ -1313,8 +1341,8 @@ async def submit_transfer_question(conversation_id: int, req: TransferQuestionRe
         if _is_irrelevant_question(question, conversation["product"], None):
             irrelevant_reply = _irrelevant_reply(conversation["product"])
             database.set_retrieval_info(conversation_id, True, "无关闲聊/非常规提问", irrelevant_reply, 1.0)
-            database.mark_answered(conversation_id, irrelevant_reply)
-            return {"success": True, "irrelevant": True, "answer": irrelevant_reply}
+            if database.mark_answered(conversation_id, irrelevant_reply, expected_status=conversation["status"]):
+                return {"success": True, "irrelevant": True, "answer": irrelevant_reply}
 
     conversation = database.get_conversation(conversation_id)
     await manager.broadcast({"type": "conversation_updated", "conversation": dict(conversation)})
@@ -1380,10 +1408,11 @@ def agent_session_messages(session_id: str, agent: dict = Depends(get_current_ag
     for row in database.list_session_messages(session_id):
         item = dict(row)
         item["image_url"] = _customer_image_url(item.get("customer_image"))
+        item["answer_image_url"] = _customer_image_url(item.pop("answer_image"))
         items.append(item)
     return {
         "items": items,
-        "pushes": database.list_agent_pushes(session_id),
+        "pushes": _with_push_image_urls(database.list_agent_pushes(session_id)),
     }
 
 
@@ -1414,10 +1443,57 @@ async def agent_answer(
     conversation = database.get_conversation(conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="对话不存在")
-    if conversation["status"] == "answered":
+    if conversation["status"] == "answered" or not database.mark_answered(
+        conversation_id, answer_text, agent["id"], agent["display_name"],
+        expected_status=conversation["status"],
+    ):
+        raise HTTPException(status_code=409, detail="该问题已被回复，请勿重复发送")
+    await manager.broadcast({"type": "answered", "id": conversation_id})
+    return {"success": True}
+
+
+@app.post("/api/agent/sessions/{session_id}/image")
+async def agent_push_image(
+    session_id: str, file: UploadFile = File(...), caption: str = Form(""),
+    agent: dict = Depends(get_current_agent),
+) -> dict:
+    if not database.session_exists(session_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    filename = await _save_chat_image(file)
+    try:
+        message_id = database.add_agent_push(
+            session_id, caption.strip()[:4000], agent["display_name"], agent_image=filename
+        )
+    except Exception:
+        (CUSTOMER_UPLOAD_DIR / filename).unlink(missing_ok=True)
+        raise
+    await manager.broadcast({"type": "agent_push", "session_id": session_id, "id": message_id})
+    return {"success": True, "id": message_id}
+
+
+@app.post("/api/agent/answer/{conversation_id}/image")
+async def agent_answer_image(
+    conversation_id: int, file: UploadFile = File(...), caption: str = Form(""),
+    agent: dict = Depends(get_current_agent),
+) -> dict:
+    conversation = database.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    if conversation["status"] not in ("pending", "claimed"):
         raise HTTPException(status_code=409, detail="该问题已被回复，请勿重复发送")
 
-    database.mark_answered(conversation_id, answer_text, agent["id"], agent["display_name"])
+    filename = await _save_chat_image(file)
+    try:
+        saved = database.mark_answered(
+            conversation_id, caption.strip()[:4000], agent["id"], agent["display_name"],
+            answer_image=filename, expected_status=conversation["status"],
+        )
+    except Exception:
+        (CUSTOMER_UPLOAD_DIR / filename).unlink(missing_ok=True)
+        raise
+    if not saved:
+        (CUSTOMER_UPLOAD_DIR / filename).unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail="该问题已被回复，请勿重复发送")
     await manager.broadcast({"type": "answered", "id": conversation_id})
     return {"success": True}
 
