@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+from batch_rules import batch_query, faq_blocked
+
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -134,6 +136,11 @@ class DocRagBot:
             self._finalize_index()
 
     def _finalize_index(self) -> None:
+        self.items = [it for it in self.items if not faq_blocked(it.question, it.answer)]
+        if not self.items:
+            self.doc_vectors = None
+            self.item_embeddings = None
+            return
         corpus = [f"{it.title} {it.title} {it.text}" for it in self.items]
         self.doc_vectors = self.vectorizer.fit_transform(corpus)
         self._build_semantic_index()
@@ -208,6 +215,8 @@ class DocRagBot:
     def retrieve(
         self, user_query: str, base_url: Optional[str] = None, api_key: Optional[str] = None
     ) -> List[Tuple[float, DocChunk]]:
+        if batch_query(user_query) or not self.items:
+            return []
         if self.doc_vectors is None:
             raise RuntimeError("索引尚未构建，请先执行 build_index()。")
 
@@ -312,7 +321,7 @@ class DocRagBot:
             print(f"[warn] 文档RAG生成回复失败: {exc}", file=sys.stderr)
             return AnswerResult(text=self._not_found_text(), matched=False, score=best_score)
 
-        if not raw_answer or NO_ANSWER_TOKEN in raw_answer:
+        if not raw_answer or NO_ANSWER_TOKEN in raw_answer or faq_blocked(user_query, raw_answer):
             return AnswerResult(text=self._not_found_text(), matched=False, score=best_score)
 
         matched_titles = "、".join(item.title for _, item in ranked if _ >= self.min_score * 0.6)

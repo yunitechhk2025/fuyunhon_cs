@@ -778,6 +778,18 @@
         padding: 24px 26px;
       }
 
+      #batch-panel {
+        margin: 12px 0;
+        padding: 12px;
+        border: 1px solid #d7dfec;
+        border-radius: 10px;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+      #batch-panel summary { cursor: pointer; font-weight: 600; }
+      #batch-panel label { display: block; min-width: 0; flex: 1; }
+      #batch-panel .faq-form-row label { min-width: 145px; }
+      #batch-status { margin: 6px 0 0; }
       .faq-toolbar {
         display: flex;
         gap: 8px;
@@ -1277,6 +1289,21 @@
             <input id="faq-search-input" type="search" placeholder="搜索问题/答案" />
             <button class="btn btn-secondary" id="faq-refresh-btn" type="button">刷新</button>
           </div>
+          <details id="batch-panel">
+            <summary>批次资料 · 仅限当前产品</summary>
+            <p>仅在产品和批号完全一致时回复出厂日期记录。请先核对厂家资料，同一批号再次保存会更新记录。删除后该批号将转人工。</p>
+            <ul class="faq-list" id="batch-list"></ul>
+            <form class="faq-form" id="batch-form">
+              <label>批号<input name="code" required maxlength="32" placeholder="3 至 32 位英文字母和数字组合" /></label>
+              <div class="faq-form-row">
+                <label>生产日期<input type="date" name="made_on" required /></label>
+                <label>有效期至<input type="date" name="expires_on" required /></label>
+              </div>
+              <button type="submit" class="btn btn-primary">核实并保存</button>
+              <button type="reset" class="btn btn-secondary">清空</button>
+              <p id="batch-status" role="status"></p>
+            </form>
+          </details>
           <div class="faq-count" id="faq-count">加载中...</div>
           <ul class="faq-list" id="faq-list"></ul>
           <div class="faq-form">
@@ -1581,6 +1608,7 @@
           refreshWechatQrPreview();
           refreshSmtpSettings();
           initFaqProductSelect();
+          refreshBatches();
           refreshFaqList();
         }
         connectWebSocket(token);
@@ -2050,7 +2078,7 @@
           const scoreText = typeof item.match_score === "number" ? `${(item.match_score * 100).toFixed(0)}%` : "-";
           return `
             <div class="intent-wrap">
-              <span class="intent-badge hit">✨ AI 识别：命中相关资料（匹配度 ${scoreText}）</span>
+              <span class="intent-badge hit">${item.batch_lookup ? "批号精确匹配（100%）" : `✨ AI 识别：命中相关资料（匹配度 ${scoreText}）`}</span>
               <div class="msg-badges">${badgesHtml}</div>
               <div class="intent-card">
                 <div class="q">${escapeHtml(item.matched_question || "")}</div>
@@ -2061,7 +2089,7 @@
         if (item.matched === 0) {
           return `
             <div class="intent-wrap">
-              <span class="intent-badge miss">⚠️ AI 识别：未找到匹配内容</span>
+              <span class="intent-badge miss">${item.batch_lookup ? "批号未核实（0%）· 转人工" : "⚠️ AI 识别：未找到匹配内容"}</span>
               <div class="msg-badges">${badgesHtml}</div>
               <div class="intent-card">${missHint}</div>
             </div>`;
@@ -2507,7 +2535,7 @@
         faqListEl.innerHTML = faqItemsCache
           .map((item) => {
             const serial = item.serial ? `#${escapeHtml(String(item.serial))} ` : "";
-            const shared = item.shared ? "· 共用" : "";
+            const shared = item.batch_blocked ? "· 含批号，已停用，请在批次资料中核实" : item.shared ? "· 共用" : "";
             return `<li data-id="${item.id}">
               <div class="faq-q">${serial}${escapeHtml(item.question || "")}</div>
               <div class="faq-a">${escapeHtml(item.answer || "")}</div>
@@ -2538,11 +2566,72 @@
         }
       }
 
+      const batchForm = document.getElementById("batch-form");
+      const batchList = document.getElementById("batch-list");
+      const batchStatus = document.getElementById("batch-status");
+      let batchRevision = 0;
+
+      async function refreshBatches() {
+        const revision = ++batchRevision;
+        const product = faqProductSelect.value;
+        const path = "/api/agent/batches/" + encodeURIComponent(product);
+        batchList.textContent = "加载中…";
+        try {
+          const { items } = await apiFetch(path);
+          if (revision !== batchRevision) return;
+          batchList.textContent = items.length ? "" : "暂无已核实批号";
+          for (const item of items) {
+            const li = document.createElement("li");
+            li.innerHTML = `<div class="faq-q">${escapeHtml(item.code)} · ${item.verified_by ? "管理员核实" : "原始题库出厂记录"}</div>
+              <div class="faq-meta">${escapeHtml(item.made_on)} 至 ${escapeHtml(item.expires_on)}
+                <div class="faq-actions"><button type="button" class="btn-secondary">编辑</button>
+                <button type="button" class="btn-danger">删除</button></div></div>`;
+            li.querySelector(".btn-secondary").onclick = () => {
+              for (const field of ["code", "made_on", "expires_on"]) batchForm.elements[field].value = item[field];
+              batchStatus.textContent = "";
+              batchForm.elements.code.focus();
+            };
+            li.querySelector(".btn-danger").onclick = async () => {
+              if (!confirm(`确定删除 ${productLabel(product)} 批号 ${item.code} 的记录？`)) return;
+              try {
+                await apiFetch(path + "/" + encodeURIComponent(item.code), { method: "DELETE" });
+                if (product !== faqProductSelect.value) return;
+                batchForm.reset();
+                batchStatus.textContent = "已删除";
+                refreshBatches();
+              } catch (err) { batchStatus.textContent = err.message; }
+            };
+            batchList.appendChild(li);
+          }
+        } catch (err) {
+          if (revision === batchRevision) batchList.textContent = err.message;
+        }
+      }
+
+      batchForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const product = faqProductSelect.value;
+        const record = Object.fromEntries(new FormData(batchForm));
+        if (!confirm(`请确认厂家记录与以下资料一致，保存后立即生效。\n${productLabel(product)} · ${record.code}\n${record.made_on} 至 ${record.expires_on}`)) return;
+        try {
+          const data = await apiFetch("/api/agent/batches/" + encodeURIComponent(product), {
+            method: "PUT", body: JSON.stringify(record),
+          });
+          if (product !== faqProductSelect.value) return;
+          batchForm.reset();
+          batchStatus.textContent = `批号 ${data.code} 已保存`;
+          refreshBatches();
+        } catch (err) { batchStatus.textContent = err.message; }
+      });
+
       faqProductSelect.addEventListener("change", () => {
+        batchForm.reset();
+        batchStatus.textContent = "";
+        refreshBatches();
         resetFaqForm();
         refreshFaqList();
       });
-      faqRefreshBtn.addEventListener("click", () => refreshFaqList());
+      faqRefreshBtn.addEventListener("click", () => { refreshFaqList(); refreshBatches(); });
       faqSearchInput.addEventListener("input", () => {
         clearTimeout(faqSearchTimer);
         faqSearchTimer = setTimeout(() => refreshFaqList(), 250);

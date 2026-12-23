@@ -7,6 +7,8 @@ from typing import Optional
 
 import bcrypt
 
+from batch_rules import batch_query, exact_code, factory_reply, faq_blocked
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DB_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -90,6 +92,16 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_conversations_session ON conversations(session_id);
             CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, sort_key);
 
+            CREATE TABLE IF NOT EXISTS product_batches (
+                product_id TEXT NOT NULL,
+                code TEXT NOT NULL,
+                made_on TEXT NOT NULL,
+                expires_on TEXT NOT NULL CHECK (expires_on > made_on),
+                verified_by INTEGER REFERENCES agents(id),
+                verified_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (product_id, code)
+            );
+
             -- 题库问答：管理员可在工作台增删改查；启动时若某产品还没有记录，会从 Excel 种子导入。
             CREATE TABLE IF NOT EXISTS faq_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,6 +119,7 @@ def init_db() -> None:
             """
         )
 
+        _add_column_if_missing(conn, "conversations", "batch_lookup", "INTEGER DEFAULT 0")
         # 兼容已部署的旧数据库：补充检索标注字段（是否命中/命中的题库问题与答案）
         _add_column_if_missing(conn, "conversations", "matched", "INTEGER")
         _add_column_if_missing(conn, "conversations", "matched_question", "TEXT")
@@ -250,17 +263,18 @@ def set_retrieval_info(
     matched_question: Optional[str],
     matched_answer: Optional[str],
     score: float,
+    batch_lookup: bool = False,
 ) -> None:
     """记录本次提问在题库中的检索结果：命中的问题/答案，或未命中。"""
     with get_conn() as conn:
         conn.execute(
             """
             UPDATE conversations
-            SET matched = ?, matched_question = ?, matched_answer = ?, match_score = ?,
+            SET matched = ?, matched_question = ?, matched_answer = ?, match_score = ?, batch_lookup = ?,
                 updated_at = datetime('now')
             WHERE id = ?
             """,
-            (1 if matched else 0, matched_question, matched_answer, score, conversation_id),
+            (1 if matched else 0, matched_question, matched_answer, score, int(batch_lookup), conversation_id),
         )
 
 
@@ -284,6 +298,7 @@ def set_question(conversation_id: int, session_id: str, question: str) -> bool:
             UPDATE conversations
             SET question = ?, awaiting_transfer_details = 0, updated_at = datetime('now')
             WHERE id = ? AND session_id = ? AND status IN ('pending', 'claimed')
+              AND is_explicit_transfer = 1
             """,
             (question, conversation_id, session_id),
         )
@@ -328,6 +343,85 @@ def set_auto_send_at(conversation_id: int, auto_send_at: Optional[str]) -> None:
             "UPDATE conversations SET auto_send_at = ? WHERE id = ?",
             (auto_send_at, conversation_id),
         )
+
+
+def seed_batches_once(product: str, records: list) -> None:
+    with get_conn() as conn:
+        cursor = conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, 'done')",
+                              (f"batch_seed_v1:{product}",))
+        if cursor.rowcount:
+            conn.executemany("""
+                INSERT OR IGNORE INTO product_batches (product_id, code, made_on, expires_on)
+                VALUES (?, ?, ?, ?)
+            """, [(product, *record) for record in records])
+
+
+def list_batches(product: str) -> list:
+    with get_conn() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT * FROM product_batches WHERE product_id = ? ORDER BY code", (product,)
+        )]
+
+
+def save_batch(product: str, code: str, made: str, expires: str, agent_id: int) -> None:
+    with get_conn() as conn:
+        conn.execute("""
+            INSERT INTO product_batches (product_id, code, made_on, expires_on, verified_by)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(product_id, code) DO UPDATE SET made_on = excluded.made_on,
+                expires_on = excluded.expires_on, verified_by = excluded.verified_by,
+                verified_at = datetime('now')
+        """, (product, code, made, expires, agent_id))
+
+
+def delete_batch(product: str, code: str) -> bool:
+    with get_conn() as conn:
+        return conn.execute("DELETE FROM product_batches WHERE product_id = ? AND code = ?",
+                            (product, code)).rowcount == 1
+
+
+def _batch_reply(conn, product: str, question: str) -> Optional[str]:
+    code = exact_code(product, question)
+    if not code:
+        return None
+    row = conn.execute("SELECT * FROM product_batches WHERE product_id = ? AND code = ?",
+                       (product, code)).fetchone()
+    if row:
+        try:
+            return factory_reply(row)
+        except ValueError:
+            return None
+    return None
+
+
+def batch_reply(product: str, question: str) -> Optional[str]:
+    with get_conn() as conn:
+        return _batch_reply(conn, product, question)
+
+
+def finish_automatic_reply(conversation_id: int, answer: str, sender: Optional[str] = None) -> bool:
+    """Recheck the current question and approved record in the same transaction as delivery."""
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if not row or row["status"] != "pending":
+            return False
+        if batch_query(row["question"]):
+            safe = row["batch_lookup"] and answer == _batch_reply(conn, row["product"], row["question"])
+        else:
+            safe = not faq_blocked(row["question"], answer)
+        if not safe:
+            conn.execute("""
+                UPDATE conversations SET matched = 0, match_score = 0, matched_question = NULL,
+                    matched_answer = NULL, ai_suggested_answer = NULL, auto_send_at = NULL,
+                    updated_at = datetime('now') WHERE id = ?
+            """, (conversation_id,))
+            return False
+        conn.execute("""
+            UPDATE conversations SET final_answer = ?, status = 'answered', answered_by_name = ?,
+                auto_send_at = NULL, updated_at = datetime('now') WHERE id = ?
+        """, (answer, sender, conversation_id))
+        return True
 
 
 def mark_answered(
@@ -494,6 +588,14 @@ def list_daily_questions(start_utc: str, end_utc: str) -> list:
             (start_utc, end_utc),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def latest_question(session_id: str):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT question, product FROM conversations WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
 
 
 def list_session_messages(session_id: str) -> list:

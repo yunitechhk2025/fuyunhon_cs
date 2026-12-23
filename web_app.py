@@ -1,10 +1,11 @@
 import asyncio
+import filecmp
 import json
 import os
 import re
 import sys
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -19,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import database
+from batch_rules import batch_query, canonical, codes, exact_code, faq_blocked, standard_record, valid_code
 from auth import create_token, decode_token, get_current_agent, require_admin
 from doc_rag_chatbot import DocRagBot
 from email_utils import DEFAULT_NOTIFY_EMAIL_TO, send_email, send_test_email
@@ -182,6 +184,12 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 
+class BatchRequest(BaseModel):
+    code: str
+    made_on: str
+    expires_on: str
+
+
 class FaqItemRequest(BaseModel):
     product_id: str
     question: str
@@ -246,9 +254,33 @@ def _faq_rows_to_items(rows: list):
     return items
 
 
+def _seed_standard_batches(product: str, originals: list, current: list) -> None:
+    records = []
+    for item in originals:
+        if item.shared:
+            continue
+        record = standard_record(product, item.question, item.answer)
+        if not record:
+            continue
+        related = [row for row in current if record[0] in (codes(row.question) | codes(row.answer))]
+        if len(related) == 1 and not related[0].shared and (
+            related[0].question, related[0].answer
+        ) == (item.question, item.answer):
+            records.append(record)
+    database.seed_batches_once(product, records)
+
+
 def _seed_faq_from_excel(product_id: str, excel_path: Path, label: str) -> None:
     """某产品数据库题库为空时，从 Excel 导入一次，之后以后台维护为准。"""
-    if database.count_faq_items(product_id) > 0:
+    existing = database.count_faq_items(product_id) > 0
+    seed_batches = (product_id == DEFAULT_PRODUCT
+                    and not database.get_setting(f"batch_seed_v1:{product_id}", ""))
+    if seed_batches and excel_path != BASE_DIR / DEFAULT_EXCEL:
+        try:
+            seed_batches = filecmp.cmp(excel_path, BASE_DIR / DEFAULT_EXCEL, shallow=False)
+        except OSError:
+            seed_batches = False
+    if existing and not seed_batches:
         return
     if not excel_path.exists():
         print(f"[warn] 产品「{label}」题库 Excel 不存在，无法种子导入: {excel_path}", file=sys.stderr)
@@ -257,6 +289,11 @@ def _seed_faq_from_excel(product_id: str, excel_path: Path, label: str) -> None:
         parsed = ExcelFaqRagBot(excel_path=str(excel_path)).parse_items()
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] 产品「{label}」题库 Excel 解析失败，已跳过导入: {exc}", file=sys.stderr)
+        return
+    if seed_batches:
+        current = _faq_rows_to_items(database.list_faq_items(product_id)) if existing else parsed
+        _seed_standard_batches(product_id, parsed, current)
+    if existing:
         return
     payload = [
         {
@@ -267,6 +304,7 @@ def _seed_faq_from_excel(product_id: str, excel_path: Path, label: str) -> None:
             "sort_order": idx + 1,
         }
         for idx, it in enumerate(parsed)
+        if not faq_blocked(it.question, it.answer)
     ]
     count = database.bulk_insert_faq_items(product_id, payload)
     print(f"[init] 已从 Excel 导入产品「{label}」题库 {count} 条到数据库")
@@ -546,10 +584,12 @@ async def _auto_send_after_timeout(conversation_id: int, ai_answer: str, timeout
     避免客户长时间等待；一旦客服已认领（状态不再是 pending），则尊重人工处理，不再自动发送。"""
     try:
         await asyncio.sleep(timeout)
-        if database.mark_answered(
-            conversation_id, ai_answer, answered_by_name=AUTO_SEND_AGENT_NAME, expected_status="pending"
-        ):
+        if database.finish_automatic_reply(conversation_id, ai_answer, AUTO_SEND_AGENT_NAME):
             await manager.broadcast({"type": "answered", "id": conversation_id})
+        else:
+            row = database.get_conversation(conversation_id)
+            if row and row["status"] == "pending":
+                await manager.broadcast({"type": "conversation_updated", "conversation": dict(row)})
     except Exception as exc:  # noqa: BLE001
         print(f"[warn] 协同模式自动发送失败: {exc}", file=sys.stderr)
 
@@ -1037,7 +1077,7 @@ async def ask_image(
         product_id,
         customer_image=filename,
     )
-    database.set_retrieval_info(conversation_id, False, None, None, 0.0)
+    database.set_retrieval_info(conversation_id, False, None, None, 0.0, batch_lookup=batch_query(question))
     database.set_is_explicit_transfer(conversation_id, True)
     conversation = database.get_conversation(conversation_id)
     await manager.broadcast({"type": "new_question", "conversation": dict(conversation)})
@@ -1061,6 +1101,7 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     session_id = req.session_id or str(uuid.uuid4())
     product = _normalize_product(req.product)
     mode = database.get_setting("global_mode", "auto")
+    is_batch = batch_query(question)
     is_greeting = _is_pure_greeting(question)
     # 客户直接说"转人工""人工客服"之类，是明确的转接要求，不是需要检索/AI 判断的正常问题——
     # 要在"无关闲聊"判断之前拦截，否则可能被误判成"与产品无关"而回一句引导语（真实发生过的 bug）。
@@ -1074,7 +1115,8 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     # 恢复的聊天记录里都看到这条消息，同时也不会被误计入"转人工请求次数"这类统计。管理员可在
     # 工作台随时关闭这个判断（一键退回"全部按正常问题处理"）。打招呼、明确要求转人工的都已在
     # 上面单独处理，这里跳过，避免重复消耗一次 AI 调用、也避免被误判。
-    if not is_greeting and not is_explicit_transfer and database.get_setting("skip_irrelevant_enabled", "true") == "true":
+    if (not is_batch and not is_greeting and not is_explicit_transfer
+            and database.get_setting("skip_irrelevant_enabled", "true") == "true"):
         if _is_irrelevant_question(question, product, req.model):
             irrelevant_reply = _irrelevant_reply(product)
             database.set_retrieval_info(conversation_id, True, "无关闲聊/非常规提问", irrelevant_reply, 1.0)
@@ -1092,7 +1134,7 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     # 客户明确要求转人工：跳过题库检索。网页上的补充问题到不了微信客服，
     # 所以不再要求客户描述问题，客户端直接出示微信二维码。
     if is_explicit_transfer:
-        database.set_retrieval_info(conversation_id, False, None, None, 0.0)
+        database.set_retrieval_info(conversation_id, False, None, None, 0.0, batch_lookup=is_batch)
         database.set_is_explicit_transfer(conversation_id, True)
         conversation = database.get_conversation(conversation_id)
         await manager.broadcast({"type": "new_question", "conversation": dict(conversation)})
@@ -1110,45 +1152,38 @@ async def ask(req: AskRequest, request: Request) -> AskResponse:
     # 客户此时应看到"AI 思考中"而不是"转人工"提示；其余情况（未命中/全人工）都应显示转人工提示。
     pending_matched = False
 
-    if mode == "auto":
-        result: Optional[AnswerResult] = None
+    if mode == "manual" and not is_batch:
+        _log_retrieval_only(conversation_id, product, question)
+    else:
+        result = AnswerResult(text="", matched=False, score=0.0)
         try:
-            result = _generate_ai_reply(product, question, req.model)
+            if is_batch:
+                answer = database.batch_reply(req.product, question) if req.product in PRODUCTS else None
+                if answer:
+                    result = AnswerResult(answer, True, 1.0, f"批号 {exact_code(product, question)}", answer)
+            else:
+                candidate = _generate_ai_reply(product, question, req.model)
+                if not codes(candidate.text) and not faq_blocked(
+                    candidate.matched_question or "", candidate.matched_answer or ""
+                ):
+                    result = candidate
         except Exception as exc:  # noqa: BLE001
-            print(f"[warn] 全AI模式生成回复失败: {exc}", file=sys.stderr)
-
-        if result is not None and result.matched:
-            database.set_retrieval_info(
-                conversation_id, True, result.matched_question, result.matched_answer, result.score
-            )
-            database.mark_answered(conversation_id, result.text)
-            return AskResponse(conversation_id=conversation_id, status="answered", answer=result.text, mode=mode)
+            print(f"[warn] 回复检索失败: {type(exc).__name__}", file=sys.stderr)
 
         database.set_retrieval_info(
-            conversation_id, False, None, None, result.score if result is not None else 0.0
+            conversation_id, result.matched, result.matched_question, result.matched_answer,
+            result.score, batch_lookup=is_batch
         )
-
-    elif mode == "collab":
-        try:
-            result = _generate_ai_reply(product, question, req.model)
-            database.set_retrieval_info(
-                conversation_id, result.matched, result.matched_question, result.matched_answer, result.score
-            )
-            if result.matched:
-                database.set_ai_suggestion(conversation_id, result.text, result.score)
-                timeout = float(
-                    database.get_setting("collab_auto_send_seconds", str(DEFAULT_COLLAB_AUTO_SEND_SECONDS))
-                )
-                auto_send_at = (datetime.utcnow() + timedelta(seconds=timeout)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                database.set_auto_send_at(conversation_id, auto_send_at)
-                asyncio.create_task(_auto_send_after_timeout(conversation_id, result.text, timeout))
-                pending_matched = True
-            # 未命中：不生成 AI 建议、不安排自动发送，完全交给客服人工处理
-        except Exception as exc:  # noqa: BLE001
-            print(f"[warn] 协同模式生成AI建议失败: {exc}", file=sys.stderr)
-            database.set_retrieval_info(conversation_id, False, None, None, 0.0)
-    elif mode == "manual":
-        _log_retrieval_only(conversation_id, product, question)
+        if mode == "auto" and result.matched:
+            if database.finish_automatic_reply(conversation_id, result.text):
+                return AskResponse(conversation_id=conversation_id, status="answered", answer=result.text, mode=mode)
+        elif mode == "collab" and result.matched:
+            database.set_ai_suggestion(conversation_id, result.text, result.score)
+            timeout = float(database.get_setting("collab_auto_send_seconds", str(DEFAULT_COLLAB_AUTO_SEND_SECONDS)))
+            auto_send_at = (datetime.now(timezone.utc) + timedelta(seconds=timeout)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            database.set_auto_send_at(conversation_id, auto_send_at)
+            asyncio.create_task(_auto_send_after_timeout(conversation_id, result.text, timeout))
+            pending_matched = True
 
     # 走到这里说明本次提问需要人工处理（全人工模式 / 协同或全AI模式下未命中题库）；
     # 只广播给工作台实时展示，不发邮件——邮件仅在客户主动留下邮箱后才发送。
@@ -1179,7 +1214,9 @@ def list_customer_session_history(session_id: str) -> dict:
                 "answer_image_url": _customer_image_url(item["answer_image"]),
                 "status": item["status"],
                 "mode_used": item["mode_used"],
-                "matched": bool(item["matched"]),
+                "matched": bool(item["matched"]) and item["mode_used"] != "manual",
+                "batch_handoff": bool(item["batch_lookup"] and item["status"] == "pending"
+                                      and (not item["matched"] or item["mode_used"] == "manual")),
                 "has_email": bool(item["customer_email"]),
                 "email": item["customer_email"] or None,
                 "awaiting_transfer_details": bool(item["awaiting_transfer_details"]),
@@ -1287,6 +1324,7 @@ def get_conversation_status(
     return {
         "id": conversation["id"],
         "status": conversation["status"],
+        "matched": bool(conversation["matched"]),
         "answer": conversation["final_answer"],
         "answer_image_url": _customer_image_url(conversation["answer_image"]),
     }
@@ -1337,7 +1375,9 @@ async def submit_transfer_question(conversation_id: int, req: TransferQuestionRe
     # 客户明确说"转人工"之后补充的这个具体问题，同样要过一遍"无关闲聊/低俗/违法/涉政等不当
     # 内容"判断——否则客户可以直接靠说一句"转人工"绕开题库检索这道判断，把无关或不当内容
     # 硬推给人工客服处理。命中的话直接按无关闲聊处理并结束。
-    if database.get_setting("skip_irrelevant_enabled", "true") == "true":
+    if batch_query(question):
+        database.set_retrieval_info(conversation_id, False, None, None, 0.0, batch_lookup=True)
+    elif database.get_setting("skip_irrelevant_enabled", "true") == "true":
         if _is_irrelevant_question(question, conversation["product"], None):
             irrelevant_reply = _irrelevant_reply(conversation["product"])
             database.set_retrieval_info(conversation_id, True, "无关闲聊/非常规提问", irrelevant_reply, 1.0)
@@ -1427,9 +1467,23 @@ async def agent_push_message(
         raise HTTPException(status_code=400, detail="消息内容不能为空")
     if not database.session_exists(session_id):
         raise HTTPException(status_code=404, detail="会话不存在")
+    _check_push_batch(session_id, content[:4000])
     message_id = database.add_agent_push(session_id, content[:4000], agent["display_name"])
     await manager.broadcast({"type": "agent_push", "session_id": session_id, "id": message_id})
     return {"success": True, "id": message_id}
+
+
+def _check_push_batch(session_id: str, answer: str) -> None:
+    if codes(answer):
+        _check_staff_batch(database.latest_question(session_id), answer)
+
+
+def _check_staff_batch(conversation, answer: str) -> None:
+    mentioned = codes(answer)
+    if not mentioned:
+        return
+    if not conversation or mentioned != {exact_code(conversation["product"], conversation["question"])}:
+        raise HTTPException(status_code=400, detail="回复中的批号与客户问题不一致，请核对产品和批号")
 
 
 @app.post("/api/agent/answer/{conversation_id}")
@@ -1443,6 +1497,7 @@ async def agent_answer(
     conversation = database.get_conversation(conversation_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="对话不存在")
+    _check_staff_batch(conversation, answer_text)
     if conversation["status"] == "answered" or not database.mark_answered(
         conversation_id, answer_text, agent["id"], agent["display_name"],
         expected_status=conversation["status"],
@@ -1459,6 +1514,7 @@ async def agent_push_image(
 ) -> dict:
     if not database.session_exists(session_id):
         raise HTTPException(status_code=404, detail="会话不存在")
+    _check_push_batch(session_id, caption.strip()[:4000])
     filename = await _save_chat_image(file)
     try:
         message_id = database.add_agent_push(
@@ -1482,6 +1538,7 @@ async def agent_answer_image(
     if conversation["status"] not in ("pending", "claimed"):
         raise HTTPException(status_code=409, detail="该问题已被回复，请勿重复发送")
 
+    _check_staff_batch(conversation, caption.strip()[:4000])
     filename = await _save_chat_image(file)
     try:
         saved = database.mark_answered(
@@ -1516,11 +1573,48 @@ def create_agent_account(req: CreateAgentRequest, agent: dict = Depends(require_
 # ---------------- 管理员：题库问答 ----------------
 
 
-@app.get("/api/agent/faq")
-def list_faq(product_id: str, q: Optional[str] = None, agent: dict = Depends(require_admin)) -> dict:
+def _require_product(product_id: str) -> None:
     if product_id not in PRODUCTS:
         raise HTTPException(status_code=400, detail="未知产品")
+
+
+@app.get("/api/agent/batches/{product_id}")
+def list_batches(product_id: str, agent: dict = Depends(require_admin)) -> dict:
+    _require_product(product_id)
+    return {"items": database.list_batches(product_id)}
+
+
+@app.put("/api/agent/batches/{product_id}")
+def save_batch(product_id: str, req: BatchRequest, agent: dict = Depends(require_admin)) -> dict:
+    _require_product(product_id)
+    code = canonical(req.code)
+    if not valid_code(code):
+        raise HTTPException(status_code=400, detail="批号须为 3 至 32 位英文字母和数字组合，不能是计量单位")
+    try:
+        made = date.fromisoformat(req.made_on)
+        expires = date.fromisoformat(req.expires_on)
+        if expires <= made:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail="请填写有效日期，且有效期须晚于生产日期")
+    database.save_batch(product_id, code, made.isoformat(), expires.isoformat(), agent["id"])
+    return {"success": True, "code": code}
+
+
+@app.delete("/api/agent/batches/{product_id}/{code}")
+def remove_batch(product_id: str, code: str, agent: dict = Depends(require_admin)) -> dict:
+    _require_product(product_id)
+    if not database.delete_batch(product_id, canonical(code)):
+        raise HTTPException(status_code=404, detail="批号不存在")
+    return {"success": True}
+
+
+@app.get("/api/agent/faq")
+def list_faq(product_id: str, q: Optional[str] = None, agent: dict = Depends(require_admin)) -> dict:
+    _require_product(product_id)
     items = database.list_faq_items(product_id, q=q)
+    for item in items:
+        item["batch_blocked"] = faq_blocked(item["question"], item["answer"])
     return {
         "product_id": product_id,
         "label": PRODUCTS[product_id]["label"],
@@ -1531,12 +1625,13 @@ def list_faq(product_id: str, q: Optional[str] = None, agent: dict = Depends(req
 
 @app.post("/api/agent/faq")
 def create_faq(req: FaqItemRequest, agent: dict = Depends(require_admin)) -> dict:
-    if req.product_id not in PRODUCTS:
-        raise HTTPException(status_code=400, detail="未知产品")
+    _require_product(req.product_id)
     question = req.question.strip()
     answer = req.answer.strip()
     if not question or not answer:
         raise HTTPException(status_code=400, detail="问题和答案不能为空")
+    if faq_blocked(question, answer):
+        raise HTTPException(status_code=400, detail="含具体批号的问答不能加入普通题库，请在批次资料中核实后保存")
     serial = (req.serial or "").strip()
     shared = bool(req.shared) or ExcelFaqRagBot._is_shared_question(serial, question)
     item_id = database.create_faq_item(
@@ -1560,6 +1655,8 @@ def update_faq(item_id: int, req: FaqItemUpdateRequest, agent: dict = Depends(re
     answer = req.answer.strip()
     if not question or not answer:
         raise HTTPException(status_code=400, detail="问题和答案不能为空")
+    if faq_blocked(question, answer):
+        raise HTTPException(status_code=400, detail="含具体批号的问答不能加入普通题库，请在批次资料中核实后保存")
     serial = (req.serial or "").strip()
     shared = bool(req.shared) or ExcelFaqRagBot._is_shared_question(serial, question)
     database.update_faq_item(

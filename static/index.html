@@ -769,6 +769,13 @@
           }
           if (msgItems.length) {
             replayChatMessages(msgItems, convItems);
+            const latest = convItems[convItems.length - 1];
+            if (latest?.batch_handoff && !msgItems.some(row =>
+              row.conversation_id === latest.id && row.role === "bot"
+            )) {
+              const bubble = addMessage("", "bot");
+              pollAnswer(latest.id, bubble, false, latest.mode_used).catch(() => {});
+            }
           } else {
             // 老会话兜底：这个会话开始于"逐条落库"功能上线之前，明细表里没有记录，只能按
             // 旧方式用对话的最终状态推演出近似的聊天记录（推演过程中产生的气泡会照常落库，
@@ -1049,6 +1056,14 @@
               headers: { "X-Chat-Session": getSessionId() },
             });
             const data = await res.json();
+            if (matched && data.status === "pending" && data.matched === false) {
+              matched = false;
+              clearTimeout(busyTimer);
+              if (!followUpEl) {
+                presentWechatQr(loadingEl, conversationId);
+                followUpEl = loadingEl;
+              }
+            }
             if (data.status === "answered" && (data.answer || data.answer_image_url)) {
               answered = true;
               clearTimeout(busyTimer);

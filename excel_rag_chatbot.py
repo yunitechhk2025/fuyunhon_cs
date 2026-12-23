@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 
+from batch_rules import batch_query, faq_blocked
+
 import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
@@ -176,6 +178,11 @@ class ExcelFaqRagBot:
             self._finalize_index()
 
     def _finalize_index(self) -> None:
+        self.items = [it for it in self.items if not faq_blocked(it.question, it.answer)]
+        if not self.items:
+            self.doc_vectors = None
+            self.item_embeddings = None
+            return
         # 问题权重更高，回答作为补充，提升短问命中率
         corpus = [f"{it.question} {it.question} {it.answer}" for it in self.items]
         self.doc_vectors = self.vectorizer.fit_transform(corpus)
@@ -255,6 +262,8 @@ class ExcelFaqRagBot:
     def retrieve(
         self, user_query: str, base_url: Optional[str] = None, api_key: Optional[str] = None
     ) -> List[Tuple[float, FaqItem]]:
+        if batch_query(user_query) or not self.items:
+            return []
         if self.doc_vectors is None:
             raise RuntimeError("索引尚未构建，请先执行 build_index()。")
 
@@ -386,7 +395,7 @@ class ExcelFaqRagBot:
             idx, greeting = selection
             if idx and 1 <= idx <= len(ranked):
                 score, item = ranked[idx - 1]
-                if not greeting:
+                if not greeting or faq_blocked(user_query, greeting):
                     greeting = "亲，为您查询到以下官方说明："
                 # 专业内容始终是题库原文的直接拼接，不经过 AI 改写，确保逐字一致
                 text = f"{greeting}\n{item.answer}"
